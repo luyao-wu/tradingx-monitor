@@ -4,21 +4,24 @@ Playback credentials are acquired from the site's normal member API, rather than
 from a manually exported HAR. Signed URLs stay in private temporary playlists;
 they are never command arguments, API status fields, or log messages.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit
-from urllib.request import Request, build_opener
+from urllib.request import Request, build_opener, getproxies
 
-from .client import Client, FetchError, NoRedirect, read_token
+from .client import Client, FetchError, NoRedirect, read_token, retry_after_seconds
 from .config import SOURCE
 from .store import encode, now
 
@@ -26,6 +29,10 @@ from .store import encode, now
 STREAM_HOST = "customer-6chy9ubzlkinqim7.cloudflarestream.com"
 QQ_MAX_BYTES = 195_000_000
 MAX_CAPTURE_BYTES = 1_000_000_000
+HLS_DOWNLOAD_WORKERS = 12
+SEGMENT_TIMEOUT = 20
+SEGMENT_ATTEMPTS = 4
+RETRYABLE_STATUSES = frozenset((408, 429, 500, 502, 503, 504))
 
 
 class VideoDownloadError(Exception):
@@ -139,6 +146,411 @@ def prepare_playlists(master, base, folder, duration_hint, fetch=stream_manifest
     return folder / "video.m3u8", duration, False
 
 
+def _parse_byterange(spec):
+    parts = str(spec).strip().split("@", 1)
+    try:
+        length = int(parts[0])
+        offset = int(parts[1]) if len(parts) == 2 else None
+    except ValueError:
+        raise VideoDownloadError("invalid_byterange") from None
+    if length <= 0 or (offset is not None and offset < 0):
+        raise VideoDownloadError("invalid_byterange")
+    return length, offset
+
+
+def _segment_ext(url):
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    return suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".bin"
+
+
+def _sub_playlists(playlist, workspace):
+    text = playlist.read_text()
+    if "#EXT-X-STREAM-INF:" not in text:
+        return [playlist]
+    root = workspace.resolve()
+    refs = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("#EXT-X-MEDIA:"):
+            uri = attrs(stripped).get("URI")
+            if uri:
+                refs.append(uri)
+        elif stripped.startswith("#EXT-X-STREAM-INF:") and index + 1 < len(lines):
+            nxt = lines[index + 1].strip()
+            if nxt and not nxt.startswith("#"):
+                refs.append(nxt)
+    found, seen = [], set()
+    for ref in refs:
+        candidate = (playlist.parent / ref).resolve()
+        if candidate.parent != root or not candidate.is_file():
+            raise VideoDownloadError("invalid_local_playlist")
+        if candidate not in seen:
+            seen.add(candidate)
+            found.append(candidate)
+    return found or [playlist]
+
+
+def _https_proxy():
+    raw = getproxies().get("https")
+    if not raw:
+        return None
+    parsed = urlsplit(raw if "://" in raw else "http://" + raw)
+    if parsed.scheme in ("http", "") and parsed.hostname and not parsed.username and not parsed.password:
+        return parsed.hostname, parsed.port or 80
+    return None
+
+
+class _SegmentFetcher:
+    """Thread-local HTTP/1.1 keep-alive fetcher for trusted Cloudflare HLS segments."""
+
+    def __init__(self, timeout=SEGMENT_TIMEOUT, context=None, connection_factory=None):
+        self.timeout = timeout
+        self.context = context or ssl.create_default_context()
+        self.connection_factory = connection_factory
+        self.proxy = None if connection_factory else _https_proxy()
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._connections = []
+
+    def _connect(self, host, port):
+        if self.connection_factory:
+            conn = self.connection_factory(host, port, self.timeout, self.context)
+        elif self.proxy:
+            conn = http.client.HTTPSConnection(self.proxy[0], self.proxy[1], timeout=self.timeout, context=self.context)
+            conn.set_tunnel(host, port)
+        else:
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.context)
+        with self._lock:
+            self._connections.append(conn)
+        return conn
+
+    def _get_conn(self, key):
+        pool = getattr(self._local, "conns", None)
+        if pool is None:
+            pool = self._local.conns = {}
+        conn = pool.get(key)
+        if conn is None:
+            conn = self._connect(key[0], key[1])
+            pool[key] = conn
+        return conn
+
+    def _drop_conn(self, key):
+        pool = getattr(self._local, "conns", None)
+        if not pool:
+            return
+        conn = pool.pop(key, None)
+        if conn is not None:
+            with self._lock:
+                try:
+                    self._connections.remove(conn)
+                except ValueError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        with self._lock:
+            conns, self._connections = self._connections, []
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def download(self, url, dest, byte_range, stopped, reserve_bytes, release_bytes):
+        trusted_stream_url(url)
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port or 443
+        target = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+        key = (host, port)
+        headers = {
+            "User-Agent": "TradingX-Local-Monitor/1.0",
+            "Connection": "keep-alive",
+            "Accept-Encoding": "identity",
+        }
+        expected_range_len = None
+        if byte_range is not None:
+            start, end = byte_range
+            expected_range_len = end - start + 1
+            headers["Range"] = f"bytes={start}-{end}"
+
+        last_error = VideoDownloadError("stream_fetch_failed")
+        for attempt in range(1, SEGMENT_ATTEMPTS + 1):
+            if stopped.is_set():
+                raise VideoDownloadError("interrupted")
+            written = 0
+            try:
+                conn = self._get_conn(key)
+                conn.request("GET", target, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                if 300 <= status < 400:
+                    self._drop_conn(key)
+                    raise VideoDownloadError("stream_redirect_blocked")
+                if status in RETRYABLE_STATUSES:
+                    delay = min(5, retry_after_seconds(response.getheader("Retry-After"))) if status == 429 else 0
+                    self._drop_conn(key)
+                    last_error = VideoDownloadError("stream_http_" + str(status))
+                    if attempt < SEGMENT_ATTEMPTS:
+                        stopped.wait(delay or (0.3 * attempt))
+                        continue
+                    raise last_error
+                if byte_range is not None and status not in (200, 206):
+                    self._drop_conn(key)
+                    raise VideoDownloadError("stream_http_" + str(status))
+                if byte_range is None and status != 200:
+                    self._drop_conn(key)
+                    raise VideoDownloadError("stream_http_" + str(status))
+
+                content_length_raw = response.getheader("Content-Length")
+                content_length = None
+                if content_length_raw is not None and not response.getheader("Transfer-Encoding"):
+                    try:
+                        content_length = int(content_length_raw)
+                    except ValueError:
+                        content_length = None
+                if content_length is not None and content_length < 0:
+                    self._drop_conn(key)
+                    raise VideoDownloadError("invalid_segment_length")
+
+                slice_start = byte_range[0] if (byte_range is not None and status == 200) else 0
+                slice_remaining = expected_range_len if (byte_range is not None and status == 200) else None
+                skipped = 0
+                raw_read = 0
+                descriptor = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    while True:
+                        if stopped.is_set():
+                            self._drop_conn(key)
+                            raise VideoDownloadError("interrupted")
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        raw_read += len(chunk)
+                        if slice_remaining is not None:
+                            if skipped < slice_start:
+                                drop = min(len(chunk), slice_start - skipped)
+                                skipped += drop
+                                chunk = chunk[drop:]
+                                if not chunk:
+                                    continue
+                            if len(chunk) > slice_remaining:
+                                chunk = chunk[:slice_remaining]
+                            slice_remaining -= len(chunk)
+                        if chunk:
+                            reserve_bytes(len(chunk))
+                            written += len(chunk)
+                            handle.write(chunk)
+                        if slice_remaining == 0:
+                            # Close connection rather than draining an unwanted full body on 200.
+                            self._drop_conn(key)
+                            break
+
+                if (response.getheader("Connection") or "").lower() == "close":
+                    self._drop_conn(key)
+                if slice_remaining is None and content_length is not None and raw_read != content_length:
+                    raise http.client.IncompleteRead(b"", max(0, content_length - raw_read))
+                if expected_range_len is not None and written != expected_range_len:
+                    raise http.client.IncompleteRead(b"", max(0, expected_range_len - written))
+                return written
+            except VideoDownloadError as error:
+                if written:
+                    release_bytes(written)
+                if dest.exists():
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                raise error
+            except (http.client.HTTPException, OSError, TimeoutError):
+                self._drop_conn(key)
+                if written:
+                    release_bytes(written)
+                if dest.exists():
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                last_error = VideoDownloadError("stream_fetch_failed")
+                if attempt < SEGMENT_ATTEMPTS:
+                    stopped.wait(0.3 * attempt)
+                    continue
+                raise last_error
+        raise last_error
+
+
+def download_hls_segments(
+    playlist,
+    workspace,
+    workers=HLS_DOWNLOAD_WORKERS,
+    max_bytes=MAX_CAPTURE_BYTES,
+    stopped=None,
+    on_progress=None,
+    fetcher=None,
+):
+    """Download every HLS segment/init/key referenced by local playlists concurrently,
+    then rewrite playlists to local relative paths so ffmpeg muxes purely from disk.
+    """
+    stop_event = stopped or threading.Event()
+    media_playlists = _sub_playlists(playlist, workspace)
+    seg_dir = workspace / "segments"
+    seg_dir.mkdir(mode=0o700, exist_ok=True)
+    seg_dir.chmod(0o700)
+
+    tasks = []
+    task_map = {}
+    rewritten = []
+
+    def register(url, byte_range=None):
+        trusted_stream_url(url)
+        key = (url, byte_range)
+        local_rel = task_map.get(key)
+        if local_rel is None:
+            name = f"{len(tasks):05d}{_segment_ext(url)}"
+            local_rel = f"segments/{name}"
+            task_map[key] = local_rel
+            tasks.append((url, byte_range, seg_dir / name))
+        return local_rel
+
+    for media_path in media_playlists:
+        lines = media_path.read_text().splitlines()
+        out_lines = []
+        pending_br = None
+        last_end_by_url = {}
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#EXT-X-BYTERANGE:"):
+                pending_br = _parse_byterange(stripped.split(":", 1)[1])
+                continue
+            if stripped.startswith("#EXT-X-MAP:"):
+                entry = attrs(stripped)
+                uri = entry.get("URI")
+                if uri:
+                    byte_range = None
+                    if "BYTERANGE" in entry:
+                        length, offset = _parse_byterange(entry["BYTERANGE"])
+                        start = offset or 0
+                        byte_range = (start, start + length - 1)
+                    local_rel = register(uri, byte_range)
+                    updated = re.sub(r'URI="[^"]+"', f'URI="{local_rel}"', stripped, count=1)
+                    if "BYTERANGE" in entry:
+                        updated = re.sub(r',?\s*BYTERANGE="[^"]*"', "", updated)
+                        updated = re.sub(r"^#EXT-X-MAP:,", "#EXT-X-MAP:", updated)
+                    out_lines.append(updated)
+                else:
+                    out_lines.append(stripped)
+                continue
+            if stripped.startswith("#EXT-X-KEY:"):
+                entry = attrs(stripped)
+                if entry.get("METHOD") not in (None, "NONE", "AES-128"):
+                    raise VideoDownloadError("drm_not_supported")
+                uri = entry.get("URI")
+                if uri and entry.get("METHOD") != "NONE":
+                    local_rel = register(uri, None)
+                    out_lines.append(re.sub(r'URI="[^"]+"', f'URI="{local_rel}"', stripped, count=1))
+                else:
+                    out_lines.append(stripped)
+                continue
+            if stripped.startswith("#"):
+                out_lines.append(stripped)
+                continue
+            byte_range = None
+            if pending_br is not None:
+                length, offset = pending_br
+                pending_br = None
+                start = offset if offset is not None else last_end_by_url.get(stripped, -1) + 1
+                end = start + length - 1
+                last_end_by_url[stripped] = end
+                byte_range = (start, end)
+            out_lines.append(register(stripped, byte_range))
+        rewritten.append((media_path, "\n".join(out_lines) + "\n"))
+
+    if not tasks:
+        return 0
+
+    abort = threading.Event()
+    bytes_lock = threading.Lock()
+    total_bytes = [0]
+
+    def is_aborted():
+        return stop_event.is_set() or abort.is_set()
+
+    class _AbortProxy:
+        def is_set(self):
+            return is_aborted()
+
+        def wait(self, timeout):
+            deadline = time.monotonic() + max(0.0, timeout)
+            while not is_aborted():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                stop_event.wait(min(0.1, remaining))
+            return True
+
+    def reserve_bytes(delta):
+        with bytes_lock:
+            if total_bytes[0] + delta > max_bytes:
+                abort.set()
+                raise VideoDownloadError("video_capture_too_large")
+            total_bytes[0] += delta
+
+    def release_bytes(delta):
+        with bytes_lock:
+            total_bytes[0] = max(0, total_bytes[0] - delta)
+
+    owns_fetcher = fetcher is None
+    active_fetcher = fetcher or _SegmentFetcher()
+    abort_proxy = _AbortProxy()
+    first_error = None
+    completed = 0
+    total = len(tasks)
+    last_report = 0.0
+
+    try:
+        max_workers = max(1, min(int(workers), total))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(active_fetcher.download, url, dest, br, abort_proxy, reserve_bytes, release_bytes)
+                for url, br, dest in tasks
+            ]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except VideoDownloadError as error:
+                    if first_error is None or (first_error.code == "interrupted" and error.code != "interrupted"):
+                        first_error = error
+                    abort.set()
+                except Exception:
+                    if first_error is None or first_error.code == "interrupted":
+                        first_error = VideoDownloadError("stream_fetch_failed")
+                    abort.set()
+                else:
+                    completed += 1
+                    now_mono = time.monotonic()
+                    if on_progress and (completed == total or now_mono - last_report >= 2.0):
+                        on_progress(completed / total)
+                        last_report = now_mono
+    finally:
+        if owns_fetcher:
+            active_fetcher.close()
+
+    if stop_event.is_set():
+        raise VideoDownloadError("interrupted")
+    if first_error is not None:
+        raise first_error
+
+    for media_path, content in rewritten:
+        private_write(media_path, content)
+    return total_bytes[0]
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -169,6 +581,7 @@ class VideoDownloads:
         self.folder.mkdir(mode=0o700, exist_ok=True);self.folder.chmod(0o700)
         self.stopped = threading.Event()
         self.process = None
+        self._progress_floor = 0.0
         with store.connect() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS video_download_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER UNIQUE NOT NULL,video_id INTEGER NOT NULL,
@@ -247,7 +660,9 @@ class VideoDownloads:
             for line in self.process.stdout:
                 if self.stopped.is_set():self.process.terminate()
                 if time.monotonic() - last_update >= 5 and line.startswith("out_time_us="):
-                    try:self._progress(job_id, int(line.strip().split("=", 1)[1]) / 1_000_000 / duration * 100)
+                    try:
+                        ratio = max(0.0, min(1.0, int(line.strip().split("=", 1)[1]) / 1_000_000 / duration))
+                        self._progress(job_id, self._progress_floor + (99.0 - self._progress_floor) * ratio)
                     except ValueError:pass
                     last_update = time.monotonic()
                 if output.exists() and output.stat().st_size > MAX_CAPTURE_BYTES:
@@ -290,9 +705,23 @@ class VideoDownloads:
                     for part in video["duration"].split(":"):hint = hint * 60 + int(part)
                 except (ValueError, KeyError):hint = 0
                 playlist, duration, needs_audio = prepare_playlists(master, url, workspace, hint)
+                local_only = False
+                if playlist.is_file():
+                    download_hls_segments(
+                        playlist,
+                        workspace,
+                        stopped=self.stopped,
+                        on_progress=lambda ratio: self._progress(job["id"], ratio * 95.0),
+                    )
+                    local_only = True
                 output = workspace / "capture.mp4"
-                self._ffmpeg(["-protocol_whitelist", "file,https,tls,tcp,crypto", "-allowed_extensions", "ALL", "-i", str(playlist),
-                              "-c", "copy", "-movflags", "+faststart"], job["id"], duration, output)
+                whitelist = "file,crypto" if local_only else "file,https,tls,tcp,crypto"
+                self._progress_floor = 95.0 if local_only else 0.0
+                try:
+                    self._ffmpeg(["-protocol_whitelist", whitelist, "-allowed_extensions", "ALL", "-i", str(playlist),
+                                  "-c", "copy", "-movflags", "+faststart"], job["id"], duration, output)
+                finally:
+                    self._progress_floor = 0.0
                 info = probe_video(output)
                 if abs(info["duration"] - duration) > max(3, duration * .02) or (needs_audio and not info["audio"]):
                     raise VideoDownloadError("incomplete_video")

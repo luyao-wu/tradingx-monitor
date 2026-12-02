@@ -1,4 +1,6 @@
 import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
@@ -12,7 +14,7 @@ from tradingx_monitor.config import Config
 from tradingx_monitor.client import FetchError
 from tradingx_monitor.store import Store,now,encode
 from tradingx_monitor.qq_push import QQAPI,QQError,QQQueue,save_settings
-from tradingx_monitor.video_downloads import VideoDownloads,VideoDownloadError,localize_playlist,prepare_playlists,trusted_stream_url
+from tradingx_monitor.video_downloads import VideoDownloads,VideoDownloadError,_SegmentFetcher,download_hls_segments,localize_playlist,prepare_playlists,trusted_stream_url
 from tradingx_monitor.web import make_server
 
 
@@ -176,6 +178,187 @@ class VideoDownloadTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as e:urlopen(base+'/api/video-files/../../secrets/token')
             self.assertEqual(e.exception.code,404)
         finally:server.shutdown();server.server_close();thread.join()
+
+    def _start_segment_server(self, payloads, fail_once=None, redirects=None, force_200_for_range=False):
+        fail_once = set(fail_once or ())
+        redirects = set(redirects or ())
+        state = {'conns': 0, 'requests': 0, 'lock': threading.Lock(), 'failed_once': set()}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def setup(self):
+                super().setup()
+                with state['lock']: state['conns'] += 1
+            def do_GET(self):
+                with state['lock']: state['requests'] += 1
+                path = self.path
+                if path in redirects:
+                    self.send_response(302)
+                    self.send_header('Location', 'https://evil.example/steal')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if path in fail_once:
+                    with state['lock']:
+                        first = path not in state['failed_once']
+                        if first: state['failed_once'].add(path)
+                    if first:
+                        body = b'upstream busy'
+                        self.send_response(503)
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                data = payloads.get(path)
+                if data is None:
+                    self.send_response(404)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                rng = self.headers.get('Range')
+                if rng and rng.startswith('bytes=') and not force_200_for_range:
+                    start, end = (int(x) for x in rng[6:].split('-', 1))
+                    part = data[start:end + 1]
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{len(data)}')
+                    self.send_header('Content-Length', str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.daemon_threads = True
+        server.handle_error = lambda *args, **kwargs: None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, state
+
+    def test_concurrent_hls_segment_download_reuses_keepalive_retries_and_rewrites_playlists(self):
+        payloads = {'/fake-playback-token/manifest/init.mp4': b'INIT' * 50, '/fake-playback-token/manifest/key.bin': b'K' * 16}
+        v_lines = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-MAP:URI="init.mp4"', '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x01']
+        a_lines = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-MAP:URI="init.mp4"']
+        for i in range(12):
+            v_name, a_name = f'v_{i}.mp4', f'a_{i}.mp4'
+            payloads['/fake-playback-token/manifest/' + v_name] = f'VIDEO-{i}-'.encode() * 100
+            payloads['/fake-playback-token/manifest/' + a_name] = f'AUDIO-{i}-'.encode() * 50
+            v_lines.extend(['#EXTINF:4.0,', v_name])
+            a_lines.extend(['#EXTINF:4.0,', a_name])
+        v_lines.append('#EXT-X-ENDLIST'); a_lines.append('#EXT-X-ENDLIST')
+        master = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=1280x720,AUDIO="a"\n720.m3u8\n'
+        manifests = {
+            'https://customer-example.cloudflarestream.com/fake-playback-token/manifest/720.m3u8': '\n'.join(v_lines) + '\n',
+            'https://customer-example.cloudflarestream.com/fake-playback-token/manifest/audio.m3u8': '\n'.join(a_lines) + '\n',
+        }
+        folder = self.config.root / 'hls_run'; folder.mkdir(mode=0o700)
+        playlist, duration, has_audio = prepare_playlists(master, BASE, folder, 48, fetch=manifests.__getitem__)
+        self.assertEqual((duration, has_audio), (48.0, True))
+        server, thread, state = self._start_segment_server(payloads, fail_once={'/fake-playback-token/manifest/v_3.mp4'})
+        progress_values = []
+        fetcher = _SegmentFetcher(timeout=5, connection_factory=lambda h, p, t, c: http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=t))
+        try:
+            total = download_hls_segments(playlist, folder, workers=4, on_progress=progress_values.append, fetcher=fetcher)
+        finally:
+            fetcher.close(); server.shutdown(); server.server_close(); thread.join()
+
+        self.assertEqual(total, sum(len(v) for v in payloads.values()))
+        self.assertEqual(progress_values[-1], 1.0)
+        # 26 unique assets + 1 retry = 27 requests across at most 4 workers + 1 reconnect on 503.
+        self.assertEqual(state['requests'], 27)
+        self.assertLessEqual(state['conns'], 5)
+        for name in ('video.m3u8', 'audio.m3u8'):
+            text = (folder / name).read_text()
+            self.assertNotIn('https://', text)
+            self.assertIn('segments/', text)
+            self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600)
+        seg_files = list((folder / 'segments').iterdir())
+        self.assertEqual(len(seg_files), len(payloads))
+        self.assertTrue(all((f.stat().st_mode & 0o777) == 0o600 for f in seg_files))
+
+    def test_concurrent_hls_supports_byterange_206_and_200_fallback(self):
+        blob = b'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        payloads = {'/fake-playback-token/manifest/all.mp4': blob}
+        media = (
+            '#EXTM3U\n#EXT-X-VERSION:6\n'
+            '#EXT-X-MAP:URI="all.mp4",BYTERANGE="10@0"\n'
+            '#EXTINF:4.0,\n#EXT-X-BYTERANGE:8@10\nall.mp4\n'
+            '#EXTINF:4.0,\n#EXT-X-BYTERANGE:6\nall.mp4\n'
+            '#EXT-X-ENDLIST\n'
+        )
+        for force_200 in (False, True):
+            folder = self.config.root / f'br_{force_200}'; folder.mkdir(mode=0o700)
+            playlist, _, _ = prepare_playlists(media, BASE, folder, 8)
+            server, thread, _ = self._start_segment_server(payloads, force_200_for_range=force_200)
+            fetcher = _SegmentFetcher(timeout=5, connection_factory=lambda h, p, t, c: http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=t))
+            try:
+                total = download_hls_segments(playlist, folder, workers=2, fetcher=fetcher)
+            finally:
+                fetcher.close(); server.shutdown(); server.server_close(); thread.join()
+            self.assertEqual(total, 24)
+            rewritten = playlist.read_text()
+            self.assertNotIn('BYTERANGE', rewritten)
+            self.assertEqual((folder / 'segments/00000.mp4').read_bytes(), blob[0:10])
+            self.assertEqual((folder / 'segments/00001.mp4').read_bytes(), blob[10:18])
+            self.assertEqual((folder / 'segments/00002.mp4').read_bytes(), blob[18:24])
+
+    def test_concurrent_hls_blocks_redirects_enforces_max_bytes_and_honors_stop(self):
+        payloads = {
+            '/fake-playback-token/manifest/init.mp4': b'A' * 100,
+            '/fake-playback-token/manifest/segment.m4s': b'B' * 500,
+        }
+        # 1) Redirect blocked without following
+        folder1 = self.config.root / 'redir'; folder1.mkdir(mode=0o700)
+        playlist1, _, _ = prepare_playlists(MEDIA, BASE, folder1, 10)
+        server, thread, _ = self._start_segment_server(payloads, redirects={'/fake-playback-token/manifest/segment.m4s'})
+        fetcher = _SegmentFetcher(timeout=5, connection_factory=lambda h, p, t, c: http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=t))
+        try:
+            with self.assertRaises(VideoDownloadError) as err:
+                download_hls_segments(playlist1, folder1, workers=2, fetcher=fetcher)
+            self.assertEqual(err.exception.code, 'stream_redirect_blocked')
+        finally:
+            fetcher.close(); server.shutdown(); server.server_close(); thread.join()
+
+        # 2) Exceeding max_bytes aborts with video_capture_too_large (not masked by interrupted)
+        folder2 = self.config.root / 'cap'; folder2.mkdir(mode=0o700)
+        playlist2, _, _ = prepare_playlists(MEDIA, BASE, folder2, 10)
+        server, thread, _ = self._start_segment_server(payloads)
+        fetcher = _SegmentFetcher(timeout=5, connection_factory=lambda h, p, t, c: http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=t))
+        try:
+            with self.assertRaises(VideoDownloadError) as err:
+                download_hls_segments(playlist2, folder2, workers=2, max_bytes=200, fetcher=fetcher)
+            self.assertEqual(err.exception.code, 'video_capture_too_large')
+        finally:
+            fetcher.close(); server.shutdown(); server.server_close(); thread.join()
+
+        # 3) Stop event interrupts immediately
+        folder3 = self.config.root / 'stop'; folder3.mkdir(mode=0o700)
+        playlist3, _, _ = prepare_playlists(MEDIA, BASE, folder3, 10)
+        stopped = threading.Event(); stopped.set()
+        with self.assertRaises(VideoDownloadError) as err:
+            download_hls_segments(playlist3, folder3, workers=2, stopped=stopped)
+        self.assertEqual(err.exception.code, 'interrupted')
+
+    def test_download_one_prefetches_segments_and_restricts_ffmpeg_to_local_files(self):
+        self.downloads.enqueue(); self.add_job()
+        seen_args = []
+        def mux(arguments, job, duration, output):
+            seen_args.extend(arguments)
+            output.write_bytes(CONTENT)
+        with patch('tradingx_monitor.video_downloads.Client') as client, \
+             patch('tradingx_monitor.video_downloads.stream_manifest', return_value=MEDIA), \
+             patch('tradingx_monitor.video_downloads.download_hls_segments', return_value=len(CONTENT)) as prefetch, \
+             patch.object(self.downloads, '_ffmpeg', side_effect=mux), \
+             patch('tradingx_monitor.video_downloads.probe_video', return_value={'duration': 10.0, 'width': 1280, 'height': 720, 'audio': True}):
+            client.return_value._get.return_value = {'cfStreamId': 'b' * 32, 'signedToken': 'private-playback-token-for-test'}
+            self.assertTrue(self.downloads.download_one())
+        self.assertEqual(prefetch.call_count, 1)
+        idx = seen_args.index('-protocol_whitelist')
+        self.assertEqual(seen_args[idx + 1], 'file,crypto')
+        self.assertEqual(list(self.downloads.folder.glob('.job-*')), [])
 
 
 if __name__=='__main__':unittest.main()
