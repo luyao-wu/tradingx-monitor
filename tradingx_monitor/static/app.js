@@ -1,4 +1,5 @@
 const $ = id => document.getElementById(id);
+const localPath = path => `.${path}`;
 const labels = {baseline:'建立历史基线',new_post:'发现新帖',updated:'帖子有编辑',unlocked:'已取得会员正文',access_changed:'读取权限变化',monitor_error:'采集异常',recovered:'采集已恢复',video_baseline:'建立视频历史基线',video_new:'新视频上线',video_updated:'视频信息更新',video_download_requested:'请求下载视频',video_file_ready:'视频已下载'};
 const formatTime = value => value ? new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Singapore',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date(value)) : '—';
 function node(tag, text, cls) { const el=document.createElement(tag); if(text!==undefined) el.textContent=text; if(cls) el.className=cls; return el; }
@@ -18,8 +19,8 @@ function postCard(post) {
     post.images.forEach((image,index)=>{
       if(image.localUrl) {
         const link=node('a',undefined,'original-image');
-        link.href=image.localUrl;link.target='_blank';link.rel='noopener noreferrer';
-        const picture=node('img');picture.src=image.localUrl;picture.alt=`帖子 #${post.id} 原图 ${index+1}`;picture.loading='lazy';
+        link.href=localPath(image.localUrl);link.target='_blank';link.rel='noopener noreferrer';
+        const picture=node('img');picture.src=localPath(image.localUrl);picture.alt=`帖子 #${post.id} 原图 ${index+1}`;picture.loading='lazy';
         link.append(picture,node('small',`原图 ${index+1} · ${Math.round(image.size/1024)} KB · 点击放大`));gallery.append(link);
       } else gallery.append(node('p',`配图 ${index+1}：${image.downloadStatus==='failed'?'下载失败，将自动重试':'等待下载原图'}`,'image-pending'));
     });
@@ -30,7 +31,7 @@ function postCard(post) {
   const link=node('a','查看原帖 ↗'); link.href=post.url; link.target='_blank'; link.rel='noopener noreferrer'; foot.append(link);
   card.append(foot); return card;
 }
-async function get(path) { const r=await fetch(path,{cache:'no-store'}); if(!r.ok) throw new Error('local_read_failed'); return r.json(); }
+async function get(path) { const r=await fetch(localPath(path),{cache:'no-store'}); if(!r.ok) throw new Error('local_read_failed'); return r.json(); }
 let busy=false;
 async function refresh() {
   if(busy) return; busy=true;
@@ -53,7 +54,7 @@ async function refresh() {
     const download=video.downloads;
     $('videoDownloadStatus').textContent=download?.enabled?`自动下载已启用 · 已保存 ${download.downloaded_files} 个 MP4 · 群内已发 ${qq.sent_video_files??0} 个 · 下载中 ${download.jobs.downloading??0} · 待下载 ${download.jobs.pending??0}${download.latest_job?.status==='downloading'?' · 当前进度 '+download.latest_job.progress.toFixed(0)+'%':''}${download.jobs.failed?' · 下载失败 '+download.jobs.failed+' 个（自动重试）':''}${qq.video_file_error?' · 文件发送待检查 '+qq.video_file_error:''}`:'视频文件自动下载未启用。';
     const file=download?.latest_file;
-    if(file){const link=node('a',`${file.display_name||'已下载视频 #'+file.video_id} · ${file.width}×${file.height} · ${(file.size/1000000).toFixed(1)} MB · 打开 MP4`);link.href=file.local_url;link.target='_blank';link.rel='noopener noreferrer';$('videoDownloadLatest').replaceChildren(link);}
+    if(file){const link=node('a',`${file.display_name||'已下载视频 #'+file.video_id} · ${file.width}×${file.height} · ${(file.size/1000000).toFixed(1)} MB · 打开 MP4`);link.href=localPath(file.local_url);link.target='_blank';link.rel='noopener noreferrer';$('videoDownloadLatest').replaceChildren(link);}
     else $('videoDownloadLatest').textContent='';
     $('qqBindHelp').hidden=!(qq.secret_configured&&qq.binding_required);
     $('qqBindCommand').textContent='';
@@ -91,7 +92,7 @@ $('loginForm').addEventListener('submit',async event=>{
     const session=await get('/api/auth/session');
     const payload=JSON.stringify({email:$('loginEmail').value.trim(),password:$('loginPassword').value});
     $('loginPassword').value='';
-    const response=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrf},body:payload});
+    const response=await fetch(localPath('/api/auth/login'),{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrf},body:payload});
     const result=await response.json();
     $('loginResult').textContent=response.ok?result.message:(result.error||'登录未完成，请重试。');
     if(response.ok) await refresh();
