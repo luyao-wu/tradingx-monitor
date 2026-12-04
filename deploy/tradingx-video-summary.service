@@ -1,0 +1,25 @@
+[Unit]
+Description=TradingX video transcription and GPT summary
+Wants=network-online.target
+After=network-online.target tradingx-monitor.service
+
+[Service]
+Type=exec
+User=tradingx
+Group=tradingx
+WorkingDirectory=/opt/tradingx-monitor
+ExecStart=/opt/tradingx-monitor/.qq-venv/bin/python -m tradingx_monitor.video_summary run
+Environment=PATH=/opt/tradingx-monitor/.qq-venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+Nice=10
+CPUQuota=100%
+MemoryHigh=384M
+MemoryMax=512M
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
