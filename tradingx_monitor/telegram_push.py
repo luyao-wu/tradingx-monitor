@@ -25,6 +25,7 @@ from .video_downloads import VideoDownloads, sha256_file
 
 API = "https://api.telegram.org"
 MAX_FILE_BYTES = 50_000_000
+MAX_PHOTO_BYTES = 10_000_000
 EVENTS = ["new_post", "updated", "video_new", "video_updated"]
 DEFAULTS = {"enabled": False, "chat_id": "", "message_thread_id": None,
             "send_images": True, "send_video_files": False, "events": EVENTS}
@@ -163,13 +164,14 @@ class TelegramAPI:
         self.opener = opener or build_opener(NoRedirect())
 
     def _request(self, method, fields, file=None, sending=True):
-        if method not in ("getMe", "sendMessage", "sendDocument", "sendVideo"):
+        if method not in ("getMe", "sendMessage", "sendDocument", "sendPhoto", "sendVideo"):
             raise TelegramError("invalid_method")
         token = read_token(self.config)
         headers = {"Accept": "application/json", "User-Agent": "TradingX-Local-Monitor/1.0"}
         if file:
             field, path, filename, content_type = file
-            if not 0 < Path(path).stat().st_size <= MAX_FILE_BYTES:
+            limit = MAX_PHOTO_BYTES if method == "sendPhoto" else MAX_FILE_BYTES
+            if not 0 < Path(path).stat().st_size <= limit:
                 raise TelegramError("file_too_large")
             body = MultipartBody(fields, field, path, filename, content_type)
             headers.update({"Content-Type": "multipart/form-data; boundary=" + body.boundary,
@@ -227,6 +229,11 @@ class TelegramAPI:
         if video: fields["supports_streaming"] = "true"
         field, method = ("video", "sendVideo") if video else ("document", "sendDocument")
         return self._request(method, fields, (field, path, filename, "video/mp4" if video else "application/octet-stream"))["message_id"]
+
+    def send_photo(self, chat_id, path, filename, caption, thread_id=None):
+        caption = split_text(caption, 1024)[0]
+        fields = {**self._fields(chat_id, thread_id), "caption": caption}
+        return self._request("sendPhoto", fields, ("photo", path, filename, "image/jpeg"))["message_id"]
 
     def doctor(self):
         data = self._request("getMe", {}, sending=False)

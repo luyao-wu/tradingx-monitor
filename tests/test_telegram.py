@@ -285,5 +285,23 @@ class TelegramTests(unittest.TestCase):
             for handler in list(logger.handlers):
                 if handler not in before: logger.removeHandler(handler); handler.close()
 
+    def test_send_photo_uses_photo_endpoint_and_enforces_photo_limit(self):
+        self.enable()
+        photo = self.config.root / 'frame.jpg'
+        photo.write_bytes(b'\xff\xd8\xff\xe0sample-jpeg')
+        api, opener = self.api([b'{"ok":true,"result":{"message_id":42}}'])
+        self.assertEqual(api.send_photo(CHAT, photo, 'frame.jpg', '关键帧说明', 7), 42)
+        request = opener.open.call_args.args[0]
+        self.assertTrue(request.full_url.endswith('/sendPhoto'))
+        raw = b''.join(request.data)
+        self.assertIn(b'name="photo"; filename="frame.jpg"', raw)
+        self.assertIn(b'Content-Type: image/jpeg', raw)
+        oversized = self.config.root / 'huge.jpg'
+        with oversized.open('wb') as handle:
+            handle.truncate(10_000_001)
+        with self.assertRaises(TelegramError) as err:
+            api.send_photo(CHAT, oversized, 'huge.jpg', '太大')
+        self.assertEqual(err.exception.code, 'file_too_large')
+
 
 if __name__ == '__main__': unittest.main()
