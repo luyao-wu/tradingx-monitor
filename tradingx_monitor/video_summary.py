@@ -96,7 +96,7 @@ def transcript_for(path, duration, settings):
             )
             subprocess.run(
                 [str(whisper), "-m", str(settings["whisper_model"]), "-f", str(wav),
-                 "-t", "1", "-l", "zh", "-ng", "-oj", "-of", str(prefix)],
+                 "-t", "2", "-l", "zh", "-ng", "-oj", "-of", str(prefix)],
                 env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=max(180, min(14400, duration * 3 + 60)),
             )

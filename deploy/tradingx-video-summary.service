@@ -13,7 +13,7 @@ Environment=PATH=/opt/tradingx-monitor/.qq-venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 UMask=0077
 Nice=10
-CPUQuota=100%
+CPUQuota=150%
 MemoryHigh=384M
 MemoryMax=512M
 Restart=on-failure
