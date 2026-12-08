@@ -1,10 +1,13 @@
 import json
 from pathlib import Path
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from tradingx_monitor.config import Config
+from tradingx_monitor.faster_whisper_worker import window_transcript
 from tradingx_monitor.store import Store, encode, now
 from tradingx_monitor.telegram_push import TelegramError
 from tradingx_monitor.video_downloads import VideoDownloads
@@ -14,6 +17,7 @@ from tradingx_monitor.video_summary import (
     render,
     request_digest,
     split_summary_messages,
+    transcript_for,
 )
 
 
@@ -90,6 +94,48 @@ class SummaryTests(unittest.TestCase):
     def fake_extract(self, _video_path, _duration, _time_ms, output_path):
         output_path.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
         return output_path
+
+    @patch("tradingx_monitor.video_summary.subprocess.run")
+    def test_int8_transcription_uses_the_dedicated_python_and_local_model(self, run):
+        run.return_value.stdout = json.dumps(self.transcript).encode()
+        settings = {"faster_whisper_python": "/opt/asr/bin/python", "faster_whisper_model": "/opt/asr/base"}
+        self.assertEqual(transcript_for("/test/video.mp4", 60, settings), self.transcript)
+        run.assert_called_once()
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], settings["faster_whisper_python"])
+        self.assertEqual(command[2:], [settings["faster_whisper_model"], "/test/video.mp4"])
+        self.assertEqual(run.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
+
+    @patch("tradingx_monitor.video_summary.subprocess.run")
+    def test_int8_failure_falls_back_to_whisper_cpp(self, run):
+        raw = [{"offsets": {"from": row["start"]}, "text": row["text"]} for row in self.transcript]
+
+        def run_command(command, **_kwargs):
+            if command[0] == "/opt/asr/bin/python":
+                raise subprocess.CalledProcessError(1, command)
+            if command[0] == "/opt/whisper/whisper-cli":
+                prefix = Path(command[command.index("-of") + 1])
+                prefix.with_suffix(".json").write_text(json.dumps({"transcription": raw}))
+
+        run.side_effect = run_command
+        settings = {"faster_whisper_python": "/opt/asr/bin/python", "faster_whisper_model": "/opt/asr/base",
+                    "whisper": Path("/opt/whisper/whisper-cli"), "whisper_model": Path("/opt/whisper/base.bin")}
+        self.assertEqual(transcript_for("/test/video.mp4", 60, settings), self.transcript)
+        self.assertEqual([call.args[0][0] for call in run.call_args_list],
+                         ["/opt/asr/bin/python", "ffmpeg", "/opt/whisper/whisper-cli"])
+
+    def test_int8_windows_keep_overlapping_words_once_at_the_video_time(self):
+        first = SimpleNamespace(words=[
+            SimpleNamespace(start=89.6, end=89.9, word="关键"),
+            SimpleNamespace(start=89.9, end=90.4, word="价位"),
+        ])
+        second = SimpleNamespace(words=[
+            SimpleNamespace(start=3.6, end=3.9, word="关键"),
+            SimpleNamespace(start=3.9, end=4.4, word="价位"),
+        ])
+        parts = list(window_transcript([first], 0, 0, 90))
+        parts.extend(window_transcript([second], 86, 90, 180))
+        self.assertEqual(parts, [{"start": 89600, "text": "关键"}, {"start": 90000, "text": "价位"}])
 
     def test_only_new_ready_video_is_automatically_summarized(self):
         self.video(100)

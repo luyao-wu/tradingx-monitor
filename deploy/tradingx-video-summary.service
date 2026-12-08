@@ -16,6 +16,7 @@ Nice=10
 CPUQuota=150%
 MemoryHigh=384M
 MemoryMax=512M
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=30

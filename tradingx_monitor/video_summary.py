@@ -8,6 +8,7 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -75,6 +76,12 @@ def settings_for(config):
         settings["whisper_model"] = Path(settings["whisper_model"])
         if any(not item.is_absolute() or not item.is_file() for item in (settings["whisper"], settings["whisper_model"])):
             raise ValueError
+        if "faster_whisper_python" in settings or "faster_whisper_model" in settings:
+            python = Path(settings["faster_whisper_python"])
+            model_dir = Path(settings["faster_whisper_model"])
+            if not (python.is_absolute() and model_dir.is_absolute()):
+                raise ValueError
+            settings.update(faster_whisper_python=python, faster_whisper_model=model_dir)
         return settings
     except (OSError, ValueError, KeyError, TypeError):
         raise SummaryError("invalid_summary_settings") from None
@@ -83,6 +90,32 @@ def settings_for(config):
 def transcript_for(path, duration, settings):
     if not 1 <= duration <= MAX_VIDEO_SECONDS:
         raise SummaryError("summary_duration_limit")
+    timeout = max(180, min(14400, duration * 3 + 60))
+    if settings.get("faster_whisper_python"):
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                [str(settings["faster_whisper_python"]), str(Path(__file__).with_name("faster_whisper_worker.py")),
+                 str(settings["faster_whisper_model"]), str(path)],
+                env={**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONNOUSERSITE": "1"},
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+            )
+            segments = json.loads(result.stdout)
+            if not segments or sum(len(item["text"]) for item in segments) > MAX_TRANSCRIPT_CHARS:
+                raise ValueError
+            last_start = 0
+            for item in segments:
+                start = item["start"]
+                if type(start) is not int or not last_start <= start <= (duration + 1) * 1000:
+                    raise ValueError
+                if not isinstance(item["text"], str) or not item["text"].strip():
+                    raise ValueError
+                last_start = start
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"faster_whisper_fallback error={type(error).__name__}", file=sys.stderr, flush=True)
+        else:
+            print(f"transcript_ready engine=faster_whisper seconds={time.monotonic() - started:.1f}", flush=True)
+            return segments
     whisper = settings["whisper"]
     env = {**os.environ, "LD_LIBRARY_PATH": str(whisper.parent), "OMP_NUM_THREADS": "1"}
     try:
@@ -98,7 +131,7 @@ def transcript_for(path, duration, settings):
                 [str(whisper), "-m", str(settings["whisper_model"]), "-f", str(wav),
                  "-t", "2", "-l", "zh", "-ng", "-oj", "-of", str(prefix)],
                 env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=max(180, min(14400, duration * 3 + 60)),
+                timeout=timeout,
             )
             raw = json.loads(prefix.with_suffix(".json").read_text())["transcription"]
             segments = [

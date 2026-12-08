@@ -16,6 +16,8 @@ Telegram 按顺序推送四类内容：
 
 在权限为 `0600` 的 `secrets/video_summary.json` 中配置 `model`、`api_key`、`whisper` 和 `whisper_model`。模型名以 `gpt-` 开头，API Key 来自 Sub2API 的 GPT 分组，两项 Whisper 路径为绝对路径。摘要通过本机 `127.0.0.1:18080` 的 `/v1/chat/completions` 处理。
 
+可选的 faster-whisper 在服务器上使用双线程 CPU INT8 转录。音频以 90 秒为一段处理，段落边界保留重叠音频，输出时间戳对应原视频。在独立 Python 虚拟环境里用 `pip install --only-binary=:all: -r requirements-video-asr.txt` 安装，并下载 [Systran 多语言 base 模型](https://huggingface.co/Systran/faster-whisper-base/tree/ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66) 到本地目录。将虚拟环境的 Python 和模型目录的绝对路径分别写入同一配置中的 `faster_whisper_python` 和 `faster_whisper_model`。转录只加载本地文件。启用后仍需保留原 Whisper 程序和模型，快速转录失败时会自动回退。
+
 ```sh
 sudo install -m 644 deploy/tradingx-video-summary.service /etc/systemd/system/
 sudo systemctl daemon-reload
