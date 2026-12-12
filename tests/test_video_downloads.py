@@ -76,6 +76,12 @@ class VideoDownloadTests(unittest.TestCase):
         self.assertEqual(self.downloads.status()['jobs'],{'pending':1})
         self.assertEqual(self.complete(),1)
         self.add_job()
+        self.assertEqual(self.downloads.status()['jobs'],{'ready':1})
+        self.assertFalse(self.downloads.download_one())
+        # Explicit manual requests remain possible and use the cached file.
+        with self.store.connect() as db:
+            self.store._event(db, now(), 'video_download_requested', video=VIDEO)
+        self.downloads.enqueue()
         self.assertEqual(self.complete(),0)
         status=self.downloads.status()
         self.assertEqual(status['downloaded_files'],1)
@@ -94,6 +100,59 @@ class VideoDownloadTests(unittest.TestCase):
         self.assertEqual(status['downloaded_files'],0)
         self.assertNotIn('private-sensitive-error',json.dumps(status))
         self.assertFalse(self.downloads.download_one())
+
+    def test_network_budget_survives_restart_and_ignores_membership_failures(self):
+        self.downloads.enqueue()
+        self.add_job()
+        errors = [FetchError("auth_required", "hidden")] * 7 + [
+            FetchError("network_error", "hidden"), FetchError("http_502", "hidden"),
+            VideoDownloadError("stream_http_503"), VideoDownloadError("stream_fetch_failed"),
+            FetchError("http_408", "hidden"), FetchError("network_error", "hidden")]
+        with patch('tradingx_monitor.video_downloads.Client') as client:
+            client.return_value._get.side_effect = errors
+            for attempt in range(1, len(errors) + 1):
+                self.downloads = VideoDownloads(self.store)
+                self.downloads.recover()
+                with self.store.connect() as db:
+                    db.execute("UPDATE video_download_jobs SET retry_at=0")
+                self.assertFalse(self.downloads.download_one())
+                job = self.downloads.status()["latest_job"]
+                self.assertEqual(job["attempts"], attempt)
+                self.assertEqual(job["network_failures"], max(0, attempt - 7))
+                self.assertEqual(job["status"], "failed" if attempt < len(errors) else "exhausted")
+            self.downloads.recover()
+            self.assertFalse(self.downloads.download_one())
+            self.assertEqual(client.return_value._get.call_count, len(errors))
+        self.add_job()
+        self.assertEqual(self.downloads.status()["jobs"], {"exhausted": 1})
+        with self.store.connect() as db:
+            self.store._event(db, now(), "video_download_requested", video=VIDEO)
+        self.downloads.enqueue()
+        self.assertEqual(self.downloads.status()["latest_job"]["network_failures"], 0)
+        self.assertEqual(self.complete(), 1)
+
+    def test_rate_limit_honors_remote_delay_at_job_and_segment_level(self):
+        self.downloads.enqueue()
+        self.add_job()
+        with patch('tradingx_monitor.video_downloads.Client') as client, \
+             patch('tradingx_monitor.video_downloads.time.time', return_value=1000):
+            client.return_value._get.side_effect = FetchError('rate_limited', 'hidden', 900)
+            self.assertFalse(self.downloads.download_one())
+            self.assertEqual(self.downloads.status()['latest_job']['retry_at'], 1900)
+            self.assertFalse(self.downloads.download_one())
+            client.return_value._get.assert_called_once()
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 429
+        response.getheader.return_value = '900'
+        fetcher = _SegmentFetcher(connection_factory=lambda *_: connection)
+        try:
+            with self.assertRaises(VideoDownloadError) as caught:
+                fetcher.download(BASE, self.config.root / 'segment', None, threading.Event(), Mock(), Mock())
+        finally:
+            fetcher.close()
+        self.assertEqual(caught.exception.retry_after, 900)
+        connection.request.assert_called_once()
 
     def test_incomplete_audio_or_duration_does_not_become_a_ready_file(self):
         self.downloads.enqueue();self.add_job()

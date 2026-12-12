@@ -498,7 +498,7 @@ class Summaries:
                 floor = db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
                 self.store._update(db, video_summary_floor=floor)
             if video_id is None:
-                where, value, ordering = "e.id>? AND e.event_type='video_new'", floor, "j.id"
+                where, value, ordering = "e.id>? AND e.event_type IN ('video_new','video_stream_ready')", floor, "j.id"
             else:
                 where, value, ordering = "j.video_id=?", video_id, "j.id DESC LIMIT 1"
             db.execute(f"""INSERT OR IGNORE INTO video_summary_jobs(asset_key,video_json,checksum,historical,updated_at)

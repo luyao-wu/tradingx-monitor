@@ -21,12 +21,13 @@ from .images import ImageArchive
 from .qq_push import format_parts
 from .store import Store, encode, now
 from .video_downloads import VideoDownloads, sha256_file
+from .video_delivery import VideoDelivery
 
 
 API = "https://api.telegram.org"
 MAX_FILE_BYTES = 50_000_000
 MAX_PHOTO_BYTES = 10_000_000
-EVENTS = ["new_post", "updated", "video_new", "video_updated"]
+EVENTS = ["new_post", "updated", "video_new"]
 DEFAULTS = {"enabled": False, "chat_id": "", "message_thread_id": None,
             "send_images": True, "send_video_files": False, "events": EVENTS}
 
@@ -55,7 +56,7 @@ def validate(settings):
     topic = result["message_thread_id"]
     if topic is not None and (type(topic) is not int or topic <= 0):
         raise TelegramError("invalid_thread_id")
-    if not isinstance(result["events"], list) or any(event not in EVENTS for event in result["events"]):
+    if not isinstance(result["events"], list) or any(event not in EVENTS and event != "video_updated" for event in result["events"]):
         raise TelegramError("invalid_events")
     return result
 
@@ -249,6 +250,7 @@ class TelegramQueue:
     def __init__(self, store):
         self.store, self.config = store, store.config
         self.images, self.videos = ImageArchive(store), VideoDownloads(store)
+        self.video_delivery = VideoDelivery("telegram")
         with store.connect() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS telegram_outbox(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL,part INTEGER NOT NULL,
@@ -261,6 +263,7 @@ class TelegramQueue:
 
     def recover(self):
         with self.store.connect() as db:
+            self.video_delivery.retire_updates(db)
             db.execute("UPDATE telegram_outbox SET status='uncertain',error_code='worker_interrupted' WHERE status='sending'")
 
     def _insert(self, db, settings, event_id, part, content, kind="text", asset_key=None):
@@ -284,14 +287,15 @@ class TelegramQueue:
             events = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 1000", (state["telegram_event_cursor"],)).fetchall()
             for event in events:
                 if event["event_type"] not in settings["events"]: continue
-                if event["event_type"] in ("video_new", "video_updated"):
-                    from .videos import format_video
-                    text = format_video(json.loads(event["details_json"])["video"], event["event_type"], event["observed_at"])
-                    for part, content in enumerate(split_text(text), 1): self._insert(db, settings, event["id"], part, content, "video")
-                else:
-                    row = db.execute("SELECT payload_json FROM revisions WHERE post_id=? AND observed_at<=? ORDER BY id DESC LIMIT 1", (event["post_id"], event["observed_at"])).fetchone()
-                    if not row: continue
-                    post = json.loads(row[0]); part = 0
+                if event["event_type"] == "video_new":
+                    text = self.video_delivery.notice(db, event, target)
+                    if text:
+                        for part, content in enumerate(split_text(text), 1):
+                            self._insert(db, settings, event["id"], part, content, "video")
+                elif event["event_type"] in ("new_post", "updated"):
+                    post = self.store.event_post(db, event)
+                    if not post: continue
+                    part = 0
                     for text in format_parts(post, event["event_type"]):
                         for content in split_text(text):
                             part += 1; self._insert(db, settings, event["id"], part, content)
@@ -302,8 +306,7 @@ class TelegramQueue:
                                 part += 1; self._insert(db, settings, event["id"], part, f"TradingX #{post['id']} 原图 {index}", "image", key)
             if events: self.store._update(db, telegram_event_cursor=events[-1]["id"])
             if settings["send_video_files"]:
-                rows = db.execute("SELECT j.event_id,j.video_json,j.asset_key,f.size FROM video_download_jobs j JOIN video_files f ON f.asset_key=j.asset_key WHERE j.status='ready' AND j.event_id>? AND NOT EXISTS(SELECT 1 FROM telegram_outbox o WHERE o.target_key=? AND o.asset_key=j.asset_key) ORDER BY j.id LIMIT 100", (state["telegram_event_floor"], target)).fetchall()
-                for row in rows:
+                for row in self.video_delivery.files(db, target, state["telegram_event_floor"]):
                     video = json.loads(row["video_json"])
                     title = f"第{video['number']}期 · " if video.get("number") else ""
                     title += video["title"]

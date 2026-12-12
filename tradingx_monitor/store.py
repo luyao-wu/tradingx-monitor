@@ -12,16 +12,38 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+# More than five historical changes in a single successful poll are archived
+# together. New publications and manual operations have independent paths.
+BATCH_THRESHOLD = 6
+
+
 def changed(previous, current):
-    """Counts, thumbnails and access changes alone are not content edits."""
-    if previous["editedAt"] != current["editedAt"]:
-        return True
-    if not previous["locked"] and not current["locked"] and previous["text"] != current["text"]:
-        return True
-    return (
-        previous["textLength"] != current["textLength"]
-        or [i.get("id") for i in previous["images"]] != [i.get("id") for i in current["images"]]
-    )
+    """Only comparable, visible content can establish an edit."""
+    if previous["locked"] or current["locked"]:
+        return False
+
+    def content(post):
+        text = " ".join(post["text"].split())
+        images = sorted(image.get("id", "") for image in post["images"])
+        return text, images
+
+    return content(previous) != content(current)
+
+
+def historical_batch(db, items, *, videos=False):
+    """Identify backfilled IDs in a burst, keeping genuinely later releases."""
+    if len(items) < BATCH_THRESHOLD:
+        return set()
+    query = ("SELECT COUNT(*),MAX(julianday(json_extract(current_json, '$.created_at'))) FROM videos"
+             if videos else "SELECT COUNT(*),MAX(julianday(json_extract(current_json, '$.createdAt'))) FROM posts")
+    count, newest = db.execute(query).fetchone()
+    if not count:
+        return set()
+    if newest is None:
+        return {item["id"] for item in items}
+    field = "created_at" if videos else "createdAt"
+    return {item["id"] for item in items
+            if not db.execute("SELECT julianday(?) > ?", (item.get(field), newest)).fetchone()[0]}
 
 
 class Store:
@@ -87,8 +109,16 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             old_state = self._state(db)
             baseline = not old_state.get("initialized", False)
-            for post in sorted(snapshot["posts"], key=lambda p: p["id"]):
-                row = db.execute("SELECT * FROM posts WHERE id=?", (post["id"],)).fetchone()
+            posts = sorted(snapshot["posts"], key=lambda p: p["id"])
+            pending = []
+            backfill = set()
+            if not baseline and len(posts) >= BATCH_THRESHOLD:
+                known = {row[0] for row in db.execute(
+                    "SELECT id FROM posts WHERE id IN (SELECT value FROM json_each(?))",
+                    (encode([p["id"] for p in posts]),))}
+                backfill = historical_batch(db, [p for p in posts if p["id"] not in known])
+            for post in posts:
+                row = db.execute("SELECT current_json FROM posts WHERE id=?", (post["id"],)).fetchone()
                 payload = encode(post)
                 full = None if post["locked"] else payload
                 kind = None
@@ -96,7 +126,7 @@ class Store:
                     db.execute("INSERT INTO posts VALUES(?,?,?,?,?,?)",
                                (post["id"], when, when, payload, full, when if full else None))
                     kind = "baseline" if baseline else "new_post"
-                    if not baseline:
+                    if not baseline and post["id"] not in backfill:
                         new_count += 1
                 else:
                     previous = json.loads(row["current_json"])
@@ -110,11 +140,20 @@ class Store:
                     if kind:
                         changed_count += 1
                 if kind:
-                    db.execute("INSERT INTO revisions(post_id,observed_at,kind,payload_json) VALUES(?,?,?,?)",
-                               (post["id"], when, kind, payload))
+                    revision_id = db.execute(
+                        "INSERT INTO revisions(post_id,observed_at,kind,payload_json) VALUES(?,?,?,?)",
+                        (post["id"], when, kind, payload)).lastrowid
                     if kind != "baseline":
-                        self._event(db, when, kind, post["id"], url=post["url"],
-                                    locked=post["locked"], createdAt=post["createdAt"], editedAt=post["editedAt"])
+                        pending.append((kind, post, revision_id))
+
+            edits = {p["id"] for kind, p, _ in pending if kind == "updated"}
+            quiet = backfill | (edits if len(edits) >= BATCH_THRESHOLD else set())
+            for kind, post, revision_id in pending:
+                if post["id"] not in quiet:
+                    self._event(db, when, kind, post["id"], revision_id=revision_id, url=post["url"],
+                                locked=post["locked"], createdAt=post["createdAt"], editedAt=post["editedAt"])
+            if quiet:
+                self._event(db, when, "batch_filtered", source="posts", count=len(quiet), ids=sorted(quiet))
             if baseline:
                 self._event(db, when, "baseline", count=len(snapshot["posts"]))
             elif old_state.get("viewer") != snapshot["viewer"]:
@@ -138,6 +177,19 @@ class Store:
             self._trim_polls(db)
         return {"baseline": baseline, "posts": len(snapshot["posts"]), "new": new_count, "changed": changed_count,
                 "viewer": snapshot["viewer"], "warning": warning}
+
+    @staticmethod
+    def event_post(db, event):
+        # Two polls can finish in the same second. Never attach a later edit
+        # (including a filtered one) to an older notification.
+        revision_id = json.loads(event["details_json"]).get("revision_id")
+        if revision_id is not None:
+            row = db.execute("SELECT payload_json FROM revisions WHERE id=? AND post_id=?",
+                             (revision_id, event["post_id"])).fetchone()
+        else:
+            row = db.execute("SELECT payload_json FROM revisions WHERE post_id=? AND observed_at<=? "
+                             "ORDER BY id DESC LIMIT 1", (event["post_id"], event["observed_at"])).fetchone()
+        return json.loads(row[0]) if row else None
 
     def failure(self, error, started_at):
         when = now()

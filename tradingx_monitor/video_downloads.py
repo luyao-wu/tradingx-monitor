@@ -32,13 +32,20 @@ MAX_CAPTURE_BYTES = 1_000_000_000
 HLS_DOWNLOAD_WORKERS = 12
 SEGMENT_TIMEOUT = 20
 SEGMENT_ATTEMPTS = 4
+MAX_NETWORK_RETRIES = 5
 RETRYABLE_STATUSES = frozenset((408, 429, 500, 502, 503, 504))
 
 
 class VideoDownloadError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, retry_after=0):
         self.code = str(code)
+        self.retry_after = retry_after
         super().__init__("视频任务错误（" + self.code + "）")
+
+
+def network_failure(code):
+    return (code in {"network_error", "stream_fetch_failed", "rate_limited"}
+            or re.fullmatch(r"(?:stream_)?http_(?:408|429|5[0-9]{2})", code) is not None)
 
 
 def video_filename(video):
@@ -103,7 +110,8 @@ def stream_manifest(url, opener=None):
             raise VideoDownloadError("invalid_manifest")
         return text
     except HTTPError as error:
-        raise VideoDownloadError("stream_http_" + str(error.code)) from None
+        delay = retry_after_seconds((error.headers or {}).get("Retry-After"))
+        raise VideoDownloadError("stream_http_" + str(error.code), delay) from None
     except (URLError, OSError, UnicodeDecodeError, FetchError):
         raise VideoDownloadError("stream_fetch_failed") from None
 
@@ -292,10 +300,11 @@ class _SegmentFetcher:
                     self._drop_conn(key)
                     raise VideoDownloadError("stream_redirect_blocked")
                 if status in RETRYABLE_STATUSES:
-                    delay = min(5, retry_after_seconds(response.getheader("Retry-After"))) if status == 429 else 0
+                    delay = retry_after_seconds(response.getheader("Retry-After"))
                     self._drop_conn(key)
-                    last_error = VideoDownloadError("stream_http_" + str(status))
-                    if attempt < SEGMENT_ATTEMPTS:
+                    last_error = VideoDownloadError("stream_http_" + str(status), delay)
+                    # Long delays belong to the persistent queue, not a worker.
+                    if attempt < SEGMENT_ATTEMPTS and delay <= 5:
                         stopped.wait(delay or (0.3 * attempt))
                         continue
                     raise last_error
@@ -586,11 +595,28 @@ class VideoDownloads:
             db.executescript("""CREATE TABLE IF NOT EXISTS video_download_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER UNIQUE NOT NULL,video_id INTEGER NOT NULL,
                 video_json TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',asset_key TEXT,error_code TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0,retry_at REAL NOT NULL DEFAULT 0,progress REAL NOT NULL DEFAULT 0,updated_at TEXT NOT NULL);
+                attempts INTEGER NOT NULL DEFAULT 0,retry_at REAL NOT NULL DEFAULT 0,progress REAL NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,network_failures INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS video_files(asset_key TEXT PRIMARY KEY,video_id INTEGER NOT NULL,
                 filename TEXT NOT NULL,size INTEGER NOT NULL,sha256 TEXT NOT NULL,duration REAL NOT NULL,
                 width INTEGER NOT NULL,height INTEGER NOT NULL,has_audio INTEGER NOT NULL,created_at TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS video_jobs_by_video ON video_download_jobs(video_id);
             """)
+            # Several workers can start together on an existing database.
+            column = "SELECT 1 FROM pragma_table_info('video_download_jobs') WHERE name='network_failures'"
+            if not db.execute(column).fetchone():
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute(column).fetchone():
+                    db.execute("ALTER TABLE video_download_jobs ADD COLUMN network_failures INTEGER NOT NULL DEFAULT 0")
+
+    def recover(self):
+        """Retire only legacy metadata work, retaining job and send history."""
+        with self.store.connect() as db:
+            db.execute("""UPDATE video_download_jobs
+                          SET status='cancelled', error_code='metadata_only', retry_at=0, updated_at=?
+                          WHERE status IN ('pending','failed','downloading')
+                            AND event_id IN (SELECT id FROM events WHERE event_type='video_updated')""", (now(),))
+            db.execute("UPDATE video_download_jobs SET status='pending',error_code='worker_interrupted',retry_at=0 WHERE status='downloading'")
 
     def enabled(self):
         from .qq_push import QQError, load_settings
@@ -625,10 +651,21 @@ class VideoDownloads:
                 self.store._update(db, video_download_cursor=db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]);return
             events = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 1000", (state["video_download_cursor"],)).fetchall()
             for event in events:
-                if event["event_type"] in ("video_new", "video_updated", "video_download_requested"):
-                    video = json.loads(event["details_json"])["video"]
-                    db.execute("INSERT OR IGNORE INTO video_download_jobs(event_id,video_id,video_json,updated_at) VALUES(?,?,?,?)",
-                               (event["id"], video["id"], encode(video), now()))
+                kind = event["event_type"]
+                if kind not in ("video_new", "video_stream_ready", "video_download_requested"):
+                    continue
+                video = json.loads(event["details_json"])["video"]
+                manual = kind == "video_download_requested"
+                if not manual and not video.get("has_stream", True):
+                    continue
+                # An automatic release gets one job per video. A manual retry
+                # can reopen an exhausted download but must not fork a live job.
+                prior = db.execute("""SELECT status FROM video_download_jobs
+                                      WHERE video_id=? AND status!='cancelled'""", (video["id"],)).fetchall()
+                if prior and (not manual or any(r["status"] in ("pending", "downloading", "failed") for r in prior)):
+                    continue
+                db.execute("INSERT OR IGNORE INTO video_download_jobs(event_id,video_id,video_json,updated_at) VALUES(?,?,?,?)",
+                           (event["id"], video["id"], encode(video), now()))
             if events:self.store._update(db, video_download_cursor=events[-1]["id"])
 
     def asset(self, key):
@@ -686,6 +723,7 @@ class VideoDownloads:
             if not row:return False
             job = dict(row)
             db.execute("UPDATE video_download_jobs SET status='downloading',attempts=attempts+1,error_code=NULL,progress=0,updated_at=? WHERE id=?", (now(), job["id"]))
+        retry_after = 0
         workspace = self.folder / (".job-" + str(job["id"]))
         try:
             shutil.rmtree(workspace, ignore_errors=True);workspace.mkdir(mode=0o700)
@@ -745,20 +783,34 @@ class VideoDownloads:
             return True
         except (FetchError, VideoDownloadError) as error:
             code = error.code
+            retry_after = error.retry_after
         except Exception:
             code = "video_download_failed"
         finally:
             shutil.rmtree(workspace, ignore_errors=True)
+        # Network failures have their own persistent budget. In particular,
+        # authorization and shutdown failures do not spend a network retry.
+        failures = job["network_failures"]
+        if network_failure(code):
+            backoff = failures
+            failures += 1
+        else:
+            retry_after = 0
+            backoff = job["attempts"]
+        exhausted = failures > MAX_NETWORK_RETRIES
+        delay = max(retry_after, min(3600, 120 * 2 ** min(backoff, 5)))
         with self.store.connect() as db:
-            db.execute("UPDATE video_download_jobs SET status='failed',error_code=?,retry_at=?,updated_at=? WHERE id=?",
-                (code, time.time() + min(3600, 120 * 2 ** min(job["attempts"], 5)), now(), job["id"]))
+            db.execute("""UPDATE video_download_jobs SET status=?,error_code=?,retry_at=?,network_failures=?,
+                          updated_at=? WHERE id=?""",
+                       ("exhausted" if exhausted else "failed", code, 0 if exhausted else time.time() + delay,
+                        failures, now(), job["id"]))
         return False
 
     def status(self):
         with self.store.connect() as db:
             counts = {r[0]:r[1] for r in db.execute("SELECT status,COUNT(*) FROM video_download_jobs GROUP BY status")}
             files, size = db.execute("SELECT COUNT(*),COALESCE(SUM(size),0) FROM video_files").fetchone()
-            latest = db.execute("SELECT id,video_id,status,progress,error_code,attempts,updated_at FROM video_download_jobs ORDER BY id DESC LIMIT 1").fetchone()
+            latest = db.execute("SELECT id,video_id,status,progress,error_code,attempts,network_failures,retry_at,updated_at FROM video_download_jobs WHERE status!='cancelled' ORDER BY id DESC LIMIT 1").fetchone()
             state = self.store._state(db)
             file = db.execute("SELECT asset_key,video_id,size,duration,width,height,has_audio,created_at FROM video_files ORDER BY created_at DESC LIMIT 1").fetchone()
         latest_file = dict(file) if file else None
@@ -779,8 +831,7 @@ def run_downloads(config):
         if downloads.process and downloads.process.poll() is None:downloads.process.terminate()
     for signum in (signal.SIGINT, signal.SIGTERM):signal.signal(signum, stop)
     with lock(config, "video_download_worker.lock"):
-        with store.connect() as db:
-            db.execute("UPDATE video_download_jobs SET status='pending',error_code='worker_interrupted',retry_at=0 WHERE status='downloading'")
+        downloads.recover()
         while not downloads.stopped.is_set():
             with store.connect() as db:store._update(db, video_download_heartbeat=now())
             try:

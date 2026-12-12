@@ -149,6 +149,18 @@ class SummaryTests(unittest.TestCase):
         self.queue.enqueue(100)
         self.assertEqual(self.queue.status()["jobs"], {"pending": 2})
 
+    def test_first_available_stream_gets_a_summary_without_summarizing_metadata(self):
+        self.queue.enqueue()
+        self.video(101, event_type="video_stream_ready")
+        self.video(102, event_type="video_updated")
+        self.video(103, event_type="video_download_requested")
+        self.queue.enqueue()
+        self.queue.enqueue()
+        self.assertEqual(self.queue.status()["jobs"], {"pending": 1})
+        with self.store.connect() as db:
+            row = db.execute("SELECT video_json FROM video_summary_jobs").fetchone()
+            self.assertEqual(json.loads(row[0])["id"], 101)
+
     def test_retries_reuse_transcript_messages_photos_and_documents(self):
         self.queue.enqueue()
         key = self.video(101)

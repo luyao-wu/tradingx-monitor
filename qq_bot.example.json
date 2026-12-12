@@ -6,5 +6,5 @@
   "enabled": false,
   "send_images": true,
   "send_video_files": false,
-  "events": ["new_post", "updated", "video_new", "video_updated"]
+  "events": ["new_post", "updated", "video_new"]
 }

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from .client import Client, FetchError, read_token
 from .config import SOURCE
-from .store import encode, now
+from .store import BATCH_THRESHOLD, encode, historical_batch, now
 
 
 def text_field(item, key, maximum=600):
@@ -73,8 +73,8 @@ class VideoClient:
         return result
 
 
-def meaningful(video):
-    # Counts, access levels, sort order and administrative revision timestamps are not video updates.
+def catalog_fields(video):
+    # Raw metadata stays in the catalog, including source spelling of duration.
     return {key: video[key] for key in ("title", "number", "description", "category",
         "content_type", "duration", "youtube_id", "has_stream", "url")}
 
@@ -106,25 +106,49 @@ class VideoMonitor:
             db.execute("BEGIN IMMEDIATE")
             state = self.store._state(db)
             baseline = not state.get("video_initialized", False)
-            created = updated = 0
+            existing = {row[0]: json.loads(row[1]) for row in db.execute("SELECT id,current_json FROM videos")}
+            unseen = [v for v in videos if v["id"] not in existing]
+            backfill = historical_batch(db, unseen, videos=True) if not baseline else set()
+            waiting = set(state.get("video_awaiting_stream", []))
+            changed_ids = set()
+            playable = []
+            created = 0
             for video in videos:
-                row = db.execute("SELECT current_json FROM videos WHERE id=?", (video["id"],)).fetchone()
-                kind = None
-                if row is None:
-                    db.execute("INSERT INTO videos VALUES(?,?,?,?)", (video["id"], encode(video), when, when))
-                    if not baseline:
-                        kind = "video_new";created += 1
-                else:
-                    if meaningful(json.loads(row[0])) != meaningful(video):
-                        kind = "video_updated";updated += 1
-                    db.execute("UPDATE videos SET current_json=?,last_seen=? WHERE id=?", (encode(video), when, video["id"]))
-                if kind:
-                    self.store._event(db, when, kind, video=video)
+                video_id = video["id"]
+                previous = existing.get(video_id)
+                if previous is None:
+                    db.execute("INSERT INTO videos VALUES(?,?,?,?)", (video_id, encode(video), when, when))
+                    if not baseline and video_id not in backfill:
+                        self.store._event(db, when, "video_new", video=video)
+                        created += 1
+                        if not video["has_stream"]:
+                            waiting.add(video_id)
+                    continue
+
+                # A title, duration, link or source replacement is not a release.
+                if catalog_fields(previous) != catalog_fields(video):
+                    changed_ids.add(video_id)
+                db.execute("UPDATE videos SET current_json=?,last_seen=? WHERE id=?", (encode(video), when, video_id))
+                if video_id in waiting and video["has_stream"]:
+                    waiting.remove(video_id)
+                    playable.append(video)
+
+            # Only a release announced after the baseline can acquire its first
+            # stream. A bulk conversion of old links must not queue old files.
+            if len(playable) < BATCH_THRESHOLD:
+                for video in playable:
+                    self.store._event(db, when, "video_stream_ready", video=video)
+                    changed_ids.discard(video["id"])
+            updated = len(changed_ids)
+            quiet = changed_ids | backfill
+            if backfill or len(quiet) >= BATCH_THRESHOLD:
+                self.store._event(db, when, "batch_filtered", source="videos", count=len(quiet), ids=sorted(quiet))
             if baseline:
                 self.store._event(db, when, "video_baseline", count=len(videos))
             self.store._update(db, video_initialized=True, video_last_success=when,
                 video_last_error=None, video_error_code=None, video_failures=0,
-                video_current_count=len(videos), video_last_new=created, video_last_updated=updated)
+                video_current_count=len(videos), video_last_new=created, video_last_updated=updated,
+                video_awaiting_stream=sorted(waiting))
         return {"baseline": baseline, "videos": len(videos), "new": created, "updated": updated}
 
     def poll(self, client=None):

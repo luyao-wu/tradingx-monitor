@@ -48,7 +48,7 @@ class VideoTests(unittest.TestCase):
         self.assertIn('第 105 期',message)
         self.assertIn('/video/157',message)
 
-    def test_initial_baseline_is_quiet_and_only_content_changes_generate_events(self):
+    def test_catalog_refreshes_titles_without_publishing_an_update(self):
         rows=self.normalize()
         self.assertTrue(self.videos.apply(rows)['baseline'])
         self.assertEqual([e['type'] for e in self.store.events()],['video_baseline'])
@@ -58,7 +58,8 @@ class VideoTests(unittest.TestCase):
         changed[0]['title']='修改后的视频标题'
         self.assertEqual(self.videos.apply(changed)['updated'],1)
         self.assertEqual(self.videos.apply(changed)['updated'],0)
-        self.assertEqual([e['type'] for e in self.store.events()],['video_updated','video_baseline'])
+        self.assertEqual(self.videos.listing()[0]['title'],'修改后的视频标题')
+        self.assertEqual([e['type'] for e in self.store.events()],['video_baseline'])
 
     def test_failed_second_endpoint_keeps_previous_snapshot_and_baseline(self):
         self.videos.apply(self.normalize())
@@ -77,7 +78,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(self.videos.apply(self.normalize())['new'],1)
         self.assertEqual(self.store.events()[0]['type'],'video_new')
 
-    def test_new_and_edited_video_queue_is_durable_deduplicated_and_skips_baseline(self):
+    def test_new_video_is_sent_only_once_even_with_legacy_settings(self):
         self.videos.apply(self.normalize())
         save_settings(self.config,{'appid':'123456','target_group_number':'123456789','target_group_name':'测试群',
             'group_openid':'','enabled':False,'events':['new_post','updated','video_new','video_updated']})
@@ -94,9 +95,10 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(queue.status()['sent_text'],0)
         self.assertFalse(queue.deliver_one(api))
         rows[1]['duration']='7:00';self.videos.apply(rows);queue.enqueue()
-        self.assertEqual(queue.status()['outbox'],{'sent':1,'pending':1})
-        self.assertTrue(queue.deliver_one(api))
-        self.assertIn('【视频信息更新】',api.send.call_args.args[1])
+        self.assertEqual(queue.status()['outbox'],{'sent':1})
+        self.assertFalse(queue.deliver_one(api))
+        api.send.assert_called_once()
+        self.assertEqual(self.videos.listing()[0]['duration'],'7:00')
 
     def test_video_test_is_marked_as_test_and_does_not_create_a_new_video_event(self):
         self.videos.apply(self.normalize())

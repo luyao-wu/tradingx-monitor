@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from .client import FetchError, NoRedirect
 from .images import ImageArchive, MAX_IMAGE_BYTES
 from .store import encode, now
+from .video_delivery import VideoDelivery
 
 
 API = "https://api.bot.qq.com"
@@ -74,7 +75,7 @@ def configure_settings(config, appid, group_number, group_name, secret, send_vid
     settings = {"appid": appid, "target_group_number": group_number,
                 "target_group_name": group_name.strip(), "group_openid": "", "enabled": False,
                 "send_images": True, "send_video_files": send_video_files,
-                "events": ["new_post", "updated", "video_new", "video_updated"]}
+                "events": ["new_post", "updated", "video_new"]}
     temporary_files, published = [], []
     try:
         for destination, content in ((secret_file, secret), (filename, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")):
@@ -315,6 +316,7 @@ class QQQueue:
         self.images = ImageArchive(store)
         from .video_downloads import VideoDownloads
         self.video_downloads = VideoDownloads(store)
+        self.video_delivery = VideoDelivery("qq")
         with store.connect() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS qq_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
@@ -332,6 +334,7 @@ class QQQueue:
 
     def recover(self):
         with self.store.connect() as db:
+            self.video_delivery.retire_updates(db)
             db.execute("UPDATE qq_outbox SET status='uncertain',error_code='worker_interrupted' WHERE status='sending'")
 
     def binding_command(self):
@@ -373,29 +376,26 @@ class QQQueue:
                 return
             rows = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 1000", (state["qq_event_cursor"],)).fetchall()
             for event in rows:
-                if event["event_type"] in ("video_new", "video_updated") and event["event_type"] in settings["events"]:
-                    from .videos import format_video
-                    video = json.loads(event["details_json"])["video"]
-                    db.execute("INSERT OR IGNORE INTO qq_outbox(event_id,part,group_openid,content,updated_at,message_type) VALUES(?,1,?,?,?,'video')",
-                        (event["id"], settings["group_openid"], format_video(video, event["event_type"], event["observed_at"]), now()))
+                if event["event_type"] not in settings["events"]:
                     continue
-                if event["event_type"] in settings["events"]:
-                    revision = db.execute("SELECT payload_json FROM revisions WHERE post_id=? AND observed_at<=? ORDER BY id DESC LIMIT 1",
-                                          (event["post_id"], event["observed_at"])).fetchone()
-                    if revision:
-                        post = json.loads(revision[0])
-                        parts = format_parts(post, event["event_type"])
-                        for number, part in enumerate(parts, 1):
-                            db.execute("INSERT OR IGNORE INTO qq_outbox(event_id,part,group_openid,content,updated_at) VALUES(?,?,?,?,?)",
-                                       (event["id"], number, settings["group_openid"], part, now()))
-                        self._add_images(db, settings, event["id"], post, len(parts))
+                if event["event_type"] == "video_new":
+                    text = self.video_delivery.notice(db, event, settings["group_openid"])
+                    if text:
+                        db.execute("INSERT OR IGNORE INTO qq_outbox(event_id,part,group_openid,content,updated_at,message_type) VALUES(?,1,?,?,?,'video')",
+                                   (event["id"], settings["group_openid"], text, now()))
+                elif event["event_type"] in ("new_post", "updated"):
+                    post = self.store.event_post(db, event)
+                    if not post:
+                        continue
+                    parts = format_parts(post, event["event_type"])
+                    for number, part in enumerate(parts, 1):
+                        db.execute("INSERT OR IGNORE INTO qq_outbox(event_id,part,group_openid,content,updated_at) VALUES(?,?,?,?,?)",
+                                   (event["id"], number, settings["group_openid"], part, now()))
+                    self._add_images(db, settings, event["id"], post, len(parts))
             if rows:
                 self.store._update(db, qq_event_cursor=rows[-1]["id"])
             if settings.get("send_video_files",False):
-                # Reconcile completed files even if a previous worker already consumed their text events.
-                files = db.execute("SELECT j.event_id,j.video_json,j.asset_key,f.size FROM video_download_jobs j JOIN video_files f ON f.asset_key=j.asset_key "
-                    "WHERE j.status='ready' AND NOT EXISTS(SELECT 1 FROM qq_outbox o WHERE o.asset_key=j.asset_key AND o.group_openid=? AND o.message_type='video_file') ORDER BY j.id LIMIT 100",(settings["group_openid"],)).fetchall()
-                for file in files:
+                for file in self.video_delivery.files(db, settings["group_openid"]):
                     video = json.loads(file["video_json"])
                     caption = f"第{video['number']}期" if video["number"] else f"视频{video['id']}"
                     caption += f" · {video['title']} · 完整MP4（{file['size']/1000000:.1f} MB）"

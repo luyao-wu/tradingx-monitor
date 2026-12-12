@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 const localPath = path => `.${path}`;
-const labels = {baseline:'建立历史基线',new_post:'发现新帖',updated:'帖子有编辑',unlocked:'已取得会员正文',access_changed:'读取权限变化',monitor_error:'采集异常',recovered:'采集已恢复',video_baseline:'建立视频历史基线',video_new:'新视频上线',video_updated:'视频信息更新',video_download_requested:'请求下载视频',video_file_ready:'视频已下载'};
+const labels = {baseline:'建立历史基线',new_post:'发现新帖',updated:'帖子有编辑',unlocked:'已取得会员正文',access_changed:'读取权限变化',monitor_error:'采集异常',recovered:'采集已恢复',video_baseline:'建立视频历史基线',video_new:'新视频上线',video_updated:'视频信息更新',video_stream_ready:'新视频已可下载',batch_filtered:'已过滤批量历史变更',video_download_requested:'请求下载视频',video_file_ready:'视频已下载'};
 const formatTime = value => value ? new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Singapore',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date(value)) : '—';
 function node(tag, text, cls) { const el=document.createElement(tag); if(text!==undefined) el.textContent=text; if(cls) el.className=cls; return el; }
 function postCard(post) {
@@ -45,14 +45,14 @@ async function refresh() {
     $('telegramDetails').textContent=telegram.configured?`Telegram 机器人对话框 · 已发正文 ${telegram.sent_text??0} 条 · 原图文件 ${telegram.sent_images??0} 个 · 视频 ${telegram.sent_video_files??0} 个 · 超限链接 ${telegram.sent_video_links??0} 条 · 待发 ${telegram.outbox?.pending??0} 条${telegram.last_error?' · 错误码 '+telegram.last_error:''}`:'功能已预置；自行配置 Token 和会话后启用，当前未连接真实 Telegram。';
     $('imageStatus').textContent=`原图已保存 ${images.counts.ready??0}/${images.total} 张 · ${(images.bytes/1024/1024).toFixed(2)} MiB${images.counts.failed?' · '+images.counts.failed+' 张下载失败，自动重试':''}${images.counts.pending?' · '+images.counts.pending+' 张等待下载':''}`;
     $('videoStatus').textContent=!video.initialized?'等待建立基线':video.last_error?'视频检查异常':video.healthy?(qq.video_notifications_enabled?'监控中 · 群通知已启用':'目录正常 · 群通知未启用'):'等待检查 / 数据已过期';
-    $('videoDetails').textContent=`已记录 ${video.stored_videos} 条视频 · 最近检查 ${formatTime(video.last_success)}${video.next_check?' · 下次 '+formatTime(video.next_check*1000):''} · 新视频通知已发 ${qq.sent_videos??0} 条${qq.video_last_test?' · 群通知测试已通过':''}${video.last_error?' · '+video.last_error:''}`;
+    $('videoDetails').textContent=`已记录 ${video.stored_videos} 条视频 · 最近检查 ${formatTime(video.last_success)}${video.next_check?' · 下次 '+formatTime(video.next_check*1000):''} · 视频通知累计已发 ${qq.sent_videos??0} 条${qq.video_last_test?' · 群通知测试已通过':''}${video.last_error?' · '+video.last_error:''}`;
     const latest=video.latest;
     if(latest) {
       const link=node('a',`最新：${latest.number?'第 '+latest.number+' 期 · ':''}${latest.title}${latest.duration?' · '+latest.duration:''}`);
       link.href=latest.url;link.target='_blank';link.rel='noopener noreferrer';$('latestVideo').replaceChildren(link);
-    } else $('latestVideo').textContent='首次建立基线后，只通知之后的新视频与视频信息更新。';
+    } else $('latestVideo').textContent='首次建立基线后，只通知新视频。旧视频资料会在本地更新。';
     const download=video.downloads;
-    $('videoDownloadStatus').textContent=download?.enabled?`自动下载已启用 · 已保存 ${download.downloaded_files} 个 MP4 · 群内已发 ${qq.sent_video_files??0} 个 · 下载中 ${download.jobs.downloading??0} · 待下载 ${download.jobs.pending??0}${download.latest_job?.status==='downloading'?' · 当前进度 '+download.latest_job.progress.toFixed(0)+'%':''}${download.jobs.failed?' · 下载失败 '+download.jobs.failed+' 个（自动重试）':''}${qq.video_file_error?' · 文件发送待检查 '+qq.video_file_error:''}`:'视频文件自动下载未启用。';
+    $('videoDownloadStatus').textContent=download?.enabled?`自动下载已启用 · 已保存 ${download.downloaded_files} 个 MP4 · 群内已发 ${qq.sent_video_files??0} 个 · 下载中 ${download.jobs.downloading??0} · 待下载 ${download.jobs.pending??0}${download.latest_job?.status==='downloading'?' · 当前进度 '+download.latest_job.progress.toFixed(0)+'%':''}${download.jobs.failed?' · 下载失败 '+download.jobs.failed+' 个（自动重试）':''}${download.jobs.exhausted?' · 网络重试已用完 '+download.jobs.exhausted+' 个':''}${qq.video_file_error?' · 文件发送待检查 '+qq.video_file_error:''}`:'视频文件自动下载未启用。';
     const file=download?.latest_file;
     if(file){const link=node('a',`${file.display_name||'已下载视频 #'+file.video_id} · ${file.width}×${file.height} · ${(file.size/1000000).toFixed(1)} MB · 打开 MP4`);link.href=localPath(file.local_url);link.target='_blank';link.rel='noopener noreferrer';$('videoDownloadLatest').replaceChildren(link);}
     else $('videoDownloadLatest').textContent='';
@@ -72,7 +72,8 @@ async function refresh() {
       const item=node('div',undefined,`event ${event.type==='new_post'?'new':event.type}`);
       item.append(node('strong',`${labels[event.type]??event.type}${event.postId?' · #'+event.postId:''}`),node('time',formatTime(event.observedAt)));
       if(event.type==='baseline') item.append(node('p',`归档 ${event.details.count} 条既有帖子，后续新增将单独记录。`));
-      if(event.type==='video_baseline') item.append(node('p',`记录 ${event.details.count} 条既有视频，之后更新才通知。`));
+      if(event.type==='video_baseline') item.append(node('p',`记录 ${event.details.count} 条既有视频，之后只通知新视频。`));
+      if(event.type==='batch_filtered') item.append(node('p',`本轮已静默归档 ${event.details.count} 条${event.details.source==='videos'?'视频':'图文'}历史变更。`));
       if(event.details.video) item.append(node('p',event.details.video.title));
       if(event.details.message) item.append(node('p',event.details.message));
       if(event.type==='access_changed') item.append(node('p',`${event.details.previous} → ${event.details.viewer}`));
