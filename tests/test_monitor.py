@@ -172,6 +172,16 @@ class ClientTests(unittest.TestCase):
             self.assertFalse(result["truncated"])
             self.assertTrue(self.make_client(pages, max_pages=1).fetch()["truncated"])
 
+    def test_incremental_stop_and_viewer_change(self):
+        pages = [{"posts":[post(4),post(3)],"hasMore":True,"viewer":"guest","total":3},
+                 {"posts":[post(1)],"hasMore":False,"viewer":"guest","total":3}]
+        with patch("tradingx_monitor.client.read_token",return_value=""):
+            recent = self.make_client(pages).fetch(anchors={3},previous_viewer="guest")
+            self.assertTrue(recent["incremental"])
+            self.assertEqual(recent["pages"],1)
+            full = self.make_client(pages).fetch(anchors={3},previous_viewer="member")
+            self.assertEqual(full["pages"],2)
+
     def test_repeated_pages_and_access_change_fail_closed(self):
         first = {"posts": [post(3)], "hasMore": True, "viewer": "guest"}
         with patch("tradingx_monitor.client.read_token", return_value=""):

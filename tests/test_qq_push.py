@@ -32,6 +32,71 @@ class QQPushTests(unittest.TestCase):
     def bind(self):
         self.assertTrue(self.queue.bind("opaque_group_openid", self.queue.binding_command()))
 
+    def test_only_confirmed_placeholders_get_one_backfill_even_after_restart(self):
+        from test_images import pictured
+        self.ingest([post(9)])
+        self.bind()
+        self.ingest([post(1), post(9)])
+        self.queue.enqueue()
+        api = Mock()
+        api.send.return_value = "ack"
+        self.assertFalse(self.queue.deliver_one(api,"files"))
+        self.assertTrue(self.queue.deliver_one(api,"posts"))
+        self.assertEqual(self.queue.status()["pending_unlocks"],1)
+        self.ingest([pictured("完整内容"), post(9,"旧帖")])
+        self.queue = QQQueue(self.store)
+        self.queue.recover()
+        self.queue.enqueue()
+        self.queue.enqueue()
+        self.assertEqual(self.queue.status()["outbox"],{"sent":1,"pending":2})
+        self.assertTrue(self.queue.deliver_one(api))
+        self.assertIn("TradingX 补发 #1",api.send.call_args.args[1])
+        self.assertEqual(self.queue.status()["pending_unlocks"],0)
+        self.ingest([post(1)])
+        self.ingest([pictured("完整内容")])
+        self.queue.enqueue()
+        self.assertEqual(self.queue.status()["outbox"],{"sent":2,"pending":1})
+        self.ingest([post(2,"第二条")])
+        self.queue.enqueue()
+        self.assertTrue(self.queue.deliver_one(api,"posts"))
+        self.assertIn("第二条",api.send.call_args.args[1])
+        self.assertFalse(self.queue.deliver_one(api))
+        self.assertTrue(self.queue.status()["waiting_image"])
+
+    def test_uncertain_placeholder_does_not_block_or_trigger_unlock(self):
+        self.ingest([])
+        self.bind()
+        self.ingest([post(1),post(2,"正常")])
+        self.queue.enqueue()
+        api = Mock()
+        api.send.side_effect = [QQError("timeout",True),"ack"]
+        self.assertFalse(self.queue.deliver_one(api))
+        self.assertTrue(self.queue.deliver_one(api))
+        self.ingest([post(1,"恢复")])
+        self.queue.enqueue()
+        self.assertFalse(self.queue.deliver_one(api))
+        self.assertEqual(self.queue.status()["outbox"],{"sent":1,"uncertain":1})
+
+    def test_unlock_before_ack_waits_for_confirmation_and_original_target(self):
+        self.ingest([])
+        self.bind()
+        self.ingest([post(1)])
+        self.queue.enqueue()
+        self.ingest([post(1,"恢复")])
+        self.queue.enqueue()
+        self.assertEqual(self.queue.status()["outbox"],{"pending":1})
+        api = Mock()
+        api.send.return_value = "ok"
+        self.assertTrue(self.queue.deliver_one(api))
+        settings = load_settings(self.config)
+        save_settings(self.config,dict(settings,group_openid="another_group"))
+        self.queue.enqueue()
+        self.assertFalse(self.queue.deliver_one(api))
+        save_settings(self.config,settings)
+        self.queue.enqueue()
+        self.assertTrue(self.queue.deliver_one(api))
+        self.assertIn("补发",api.send.call_args.args[1])
+
     def test_binding_rejects_wrong_command_raw_number_and_rebinding(self):
         self.assertFalse(self.queue.bind("other_openid","wrong command"))
         self.assertFalse(self.queue.bind("123456789",self.queue.binding_command()))

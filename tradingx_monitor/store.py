@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import sqlite3
+import time
 
 
 def now():
@@ -71,6 +72,9 @@ class Store:
                     finished_at TEXT NOT NULL, ok INTEGER NOT NULL, post_count INTEGER,
                     new_count INTEGER, changed_count INTEGER, error_code TEXT
                 );
+                CREATE TABLE IF NOT EXISTS video_timings (
+                    video_id INTEGER NOT NULL, stage TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL, PRIMARY KEY(video_id,stage));
                 CREATE INDEX IF NOT EXISTS revisions_post ON revisions(post_id, id);
             """)
         config.database.chmod(0o600)
@@ -103,6 +107,16 @@ class Store:
     def _trim_polls(db):
         db.execute("DELETE FROM polls WHERE id <= (SELECT COALESCE(MAX(id),0)-1000 FROM polls)")
 
+    def record_elapsed(self, video_id, stage, started):
+        # A metrics write must never change the outcome of a delivery.
+        elapsed = max(0, round((time.monotonic() - started) * 1000))
+        try:
+            with self.connect() as db:
+                db.execute("INSERT OR REPLACE INTO video_timings VALUES (?,?,?,?)",
+                           (video_id, stage, elapsed, now()))
+        except sqlite3.Error:
+            pass
+
     def success(self, snapshot, started_at):
         when, new_count, changed_count = now(), 0, 0
         with self.connect() as db:
@@ -110,6 +124,7 @@ class Store:
             old_state = self._state(db)
             baseline = not old_state.get("initialized", False)
             posts = sorted(snapshot["posts"], key=lambda p: p["id"])
+            incremental = snapshot.get("incremental", False)
             pending = []
             backfill = set()
             if not baseline and len(posts) >= BATCH_THRESHOLD:
@@ -117,6 +132,10 @@ class Store:
                     "SELECT id FROM posts WHERE id IN (SELECT value FROM json_each(?))",
                     (encode([p["id"] for p in posts]),))}
                 backfill = historical_batch(db, [p for p in posts if p["id"] not in known])
+            if snapshot.get("reconcile_history") and not baseline:
+                # Extending the page limit must not broadcast previously unseen old posts.
+                high = db.execute("SELECT COALESCE(MAX(id),0) FROM posts").fetchone()[0]
+                backfill.update(p["id"] for p in posts if p["id"] <= high)
             for post in posts:
                 row = db.execute("SELECT current_json FROM posts WHERE id=?", (post["id"],)).fetchone()
                 payload = encode(post)
@@ -147,7 +166,9 @@ class Store:
                         pending.append((kind, post, revision_id))
 
             edits = {p["id"] for kind, p, _ in pending if kind == "updated"}
-            quiet = backfill | (edits if len(edits) >= BATCH_THRESHOLD else set())
+            # Existing records may have genuine edits or unlocks in the same snapshot.
+            new_ids = {p["id"] for kind, p, _ in pending if kind == "new_post"}
+            quiet = (backfill & new_ids) | (edits if len(edits) >= BATCH_THRESHOLD else set())
             for kind, post, revision_id in pending:
                 if post["id"] not in quiet:
                     self._event(db, when, kind, post["id"], revision_id=revision_id, url=post["url"],
@@ -164,12 +185,15 @@ class Store:
             warning = None
             if snapshot["auth_configured"] and (snapshot["viewer"] not in ("member", "owner") or locked_count):
                 warning = "已配置凭据，但部分或全部正文仍受限；请检查会员有效期和登录态"
-            if snapshot["truncated"]:
+            truncated = old_state.get("truncated", False) if incremental else snapshot["truncated"]
+            if not incremental:
+                self._update(db, last_full_poll=when, full_count=len(posts))
+            if truncated:
                 warning = (warning + "；" if warning else "") + "已达到分页上限，较旧帖子尚未覆盖"
             self._update(db, initialized=True, last_attempt=started_at, last_success=when,
                          last_error=None, error_code=None, consecutive_failures=0,
                          viewer=snapshot["viewer"], auth_configured=snapshot["auth_configured"],
-                         source_total=snapshot["total"], pages=snapshot["pages"], truncated=snapshot["truncated"],
+                         source_total=snapshot["total"], pages=snapshot["pages"], truncated=truncated, incremental=incremental,
                          last_post_count=len(snapshot["posts"]), last_locked_count=locked_count,
                          warning=warning, next_poll_at=None)
             db.execute("INSERT INTO polls(started_at,finished_at,ok,post_count,new_count,changed_count) VALUES(?,?,?,?,?,?)",
@@ -221,12 +245,12 @@ class Store:
             if row:
                 post = json.loads(row[0])
                 state["latest_post"] = {k: post[k] for k in ("id", "createdAt", "editedAt", "locked", "url")}
-        state["interval_seconds"] = self.config.interval_seconds
+        state["interval_seconds"] = self.config.post_interval_seconds or self.config.interval_seconds
         state["dashboard_url"] = f"http://127.0.0.1:{self.config.port}"
         state["healthy"] = False
         if state.get("last_success") and not state.get("last_error"):
             age = (datetime.now(timezone.utc) - datetime.fromisoformat(state["last_success"].replace("Z", "+00:00"))).total_seconds()
-            state["healthy"] = age <= self.config.interval_seconds * 2 + self.config.request_timeout * self.config.max_pages + 30
+            state["healthy"] = age <= state["interval_seconds"] * 2 + self.config.request_timeout * self.config.max_pages + 30
         return state
 
     def posts(self, limit=50):

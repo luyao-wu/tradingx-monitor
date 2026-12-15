@@ -531,7 +531,9 @@ class Summaries:
             if job["status"] == "pending":
                 self.analyze(job, settings)
             else:
+                started = time.monotonic()
                 self.deliver(job, telegram, api)
+                self.store.record_elapsed(json.loads(job["video_json"])["id"], "telegram", started)
         except SummaryError as error:
             self.update(key, status="failed" if attempts >= MAX_ATTEMPTS else job["status"],
                         error=str(error), retry_at=time.time() + min(3600, 30 * 2 ** attempts))
@@ -558,10 +560,14 @@ class Summaries:
         key = job["asset_key"]
         video_file, video_path = self._video_file(key)
         video = json.loads(job["video_json"])
+        started = time.monotonic()
         segments = json.loads(job["transcript"]) if job["transcript"] else transcript_for(video_path, video_file["duration"], settings)
         if not job["transcript"]:
             self.update(key, transcript=encode(segments))
+            self.store.record_elapsed(video["id"], "transcription", started)
+        started = time.monotonic()
         digest = request_digest(video["title"], segments, settings)
+        self.store.record_elapsed(video["id"], "digest", started)
         text, document, transcript_doc = render(video, digest, segments=segments, historical=bool(job["historical"]))
         keyframes = digest.get("keyframes", [])
         self.update(

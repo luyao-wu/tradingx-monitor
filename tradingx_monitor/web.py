@@ -1,5 +1,6 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import secrets
 import threading
@@ -23,6 +24,26 @@ def make_server(config, store):
     last_login = [None]
 
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            self.begin = time.monotonic()
+            self.first_ms = self.code = None
+            self.disconnected = False
+            try:
+                super().handle_one_request()
+            finally:
+                if self.code is not None:
+                    path = getattr(self, "path", "").partition("?")[0]
+                    kind = "media" if path.startswith(("/api/video-files/","/api/images/")) else (
+                        "api" if path.startswith("/api/") else "static")
+                    logging.getLogger("tradingx.http").info(
+                        "request kind=%s status=%s first_ms=%s elapsed_ms=%d disconnected=%d",
+                        kind, self.code, self.first_ms, (time.monotonic()-self.begin)*1000, self.disconnected)
+
+        def send_response(self, code, message=None):
+            self.code = int(code)
+            self.first_ms = int((time.monotonic() - self.begin)*1000)
+            super().send_response(code, message)
+
         def log_message(self, *args):
             pass
 
@@ -40,7 +61,7 @@ def make_server(config, store):
             try:
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.disconnected = True
 
         def do_GET(self):
             hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
@@ -136,7 +157,7 @@ def make_server(config, store):
                         chunk=handle.read(min(65536,remaining))
                         if not chunk:break
                         self.wfile.write(chunk);remaining-=len(chunk)
-                except (BrokenPipeError,ConnectionResetError):pass
+                except (BrokenPipeError,ConnectionResetError):self.disconnected = True
 
         def do_POST(self):
             host = self.headers.get("Host", "")

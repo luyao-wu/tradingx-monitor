@@ -9,6 +9,7 @@ import re
 import secrets
 import tempfile
 import time
+import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
@@ -112,8 +113,24 @@ def read_secret(config):
     return value
 
 
+class SendPacer:
+    """Serialize final message starts across independent text and upload lanes."""
+    def __init__(self, interval=5):
+        self.interval = interval
+        self.next_start = 0
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            delay = self.next_start - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self.next_start = time.monotonic() + self.interval
+
+
 class QQAPI:
-    def __init__(self, config, settings=None, opener=None):
+    def __init__(self, config, settings=None, opener=None, pacer=None):
+        self.pacer = pacer
         self.config = config
         self.settings = settings or load_settings(config)
         self.opener = opener or build_opener(NoRedirect())
@@ -124,6 +141,8 @@ class QQAPI:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if authenticated:
             headers["Authorization"] = "QQBot " + self.access_token()
+        if sending and self.pacer:
+            self.pacer.wait()
         request = Request(API + path, data=encode(body).encode() if body is not None else None,
                           headers=headers, method="POST" if body is not None else "GET")
         try:
@@ -297,10 +316,13 @@ class QQAPI:
         return sent["id"]
 
 
+LOCKED_NOTICE = "有新动态，当前会员正文暂不可读，请前往原站查看。"
+
+
 def format_parts(post, event_type):
     label = "新帖" if event_type == "new_post" else "内容更新"
     body = post.get("text") if not post["locked"] else None
-    body = body if body is not None else "有新动态，当前会员正文暂不可读，请前往原站查看。"
+    body = body if body is not None else LOCKED_NOTICE
     chunks = [body[i:i + 1400] for i in range(0, len(body), 1400)] or [""]
     published = datetime.fromisoformat(post["createdAt"].replace("Z", "+00:00")).astimezone(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M（新加坡时间）")
     parts = []
@@ -324,6 +346,12 @@ class QQQueue:
                 status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL, error_code TEXT, message_id TEXT,
                 UNIQUE(event_id,part,group_openid));""")
+            db.execute("""CREATE TABLE IF NOT EXISTS qq_backfills (
+                group_openid TEXT NOT NULL, post_id INTEGER NOT NULL,
+                placeholder_id INTEGER NOT NULL, full_event_id INTEGER,
+                PRIMARY KEY(group_openid,post_id))""")
+            db.execute("CREATE INDEX IF NOT EXISTS qq_delivery_order ON qq_outbox(status,group_openid,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS events_post_kind ON events(post_id,event_type,id)")
             columns = {r[1] for r in db.execute("PRAGMA table_info(qq_outbox)")}
             if "message_type" not in columns:
                 db.execute("ALTER TABLE qq_outbox ADD COLUMN message_type TEXT NOT NULL DEFAULT 'text'")
@@ -363,6 +391,38 @@ class QQQueue:
         save_settings(self.store.config, settings)
         return True
 
+    def _reconcile_backfills(self, db, settings, state):
+        # Only a confirmed send creates a debt. A bulk unlock alone is never a send trigger.
+        if "new_post" not in settings["events"] or state.get("viewer") not in ("member", "owner"):
+            return
+        target = settings["group_openid"]
+        rows = db.execute("""SELECT b.post_id, p.current_json, u.id AS event_id
+            FROM qq_backfills b JOIN posts p ON p.id=b.post_id
+            JOIN events u ON u.id=(SELECT MAX(id) FROM events WHERE post_id=b.post_id AND event_type='unlocked')
+            JOIN qq_outbox placeholder ON placeholder.id=b.placeholder_id
+            WHERE b.group_openid=? AND b.full_event_id IS NULL AND placeholder.status='sent'
+            AND placeholder.group_openid=b.group_openid AND u.id>placeholder.event_id
+            ORDER BY u.id""", (target,)).fetchall()
+        for row in rows:
+            post = json.loads(row["current_json"])
+            if post["locked"] or post.get("text") is None:
+                continue
+            # Do not race a manual backfill, edit, retry or uncertain send. Image uniqueness
+            # is enforced independently by qq_image_dedup. One transaction claims all parts.
+            existing = db.execute("""SELECT q.event_id FROM qq_outbox q JOIN events e ON e.id=q.event_id
+                WHERE q.group_openid=? AND e.post_id=? AND q.message_type='text' AND q.part=1
+                AND q.status!='cancelled' AND instr(q.content,?)=0 ORDER BY q.id DESC LIMIT 1""",
+                (target, post["id"], LOCKED_NOTICE)).fetchone()
+            event_id = existing[0] if existing else row["event_id"]
+            if not existing:
+                parts = format_parts(post, "new_post")
+                for number, text in enumerate(parts, 1):
+                    db.execute("""INSERT INTO qq_outbox(event_id,part,group_openid,content,updated_at)
+                        VALUES(?,?,?,?,?)""", (event_id, number, target, text.replace("TradingX 新帖", "TradingX 补发", 1), now()))
+                self._add_images(db, settings, event_id, post, len(parts))
+            db.execute("UPDATE qq_backfills SET full_event_id=? WHERE group_openid=? AND post_id=?",
+                       (event_id, target, post["id"]))
+
     def enqueue(self):
         settings = load_settings(self.store.config)
         if not settings.get("enabled") or not settings.get("group_openid"):
@@ -394,6 +454,7 @@ class QQQueue:
                     self._add_images(db, settings, event["id"], post, len(parts))
             if rows:
                 self.store._update(db, qq_event_cursor=rows[-1]["id"])
+            self._reconcile_backfills(db, settings, state)
             if settings.get("send_video_files",False):
                 for file in self.video_delivery.files(db, settings["group_openid"]):
                     video = json.loads(file["video_json"])
@@ -432,22 +493,33 @@ class QQQueue:
             last_part = db.execute("SELECT COALESCE(MAX(part),0) FROM qq_outbox WHERE event_id=? AND group_openid=?", (event[0], settings["group_openid"])).fetchone()[0]
             return self._add_images(db, settings, event[0], json.loads(row[0]), last_part)
 
-    def deliver_one(self, api):
+    def deliver_one(self, api, lane="any"):
         settings = load_settings(self.store.config)
         if not settings.get("enabled") or not settings.get("group_openid"):
             return False
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM qq_outbox WHERE status IN ('uncertain','sending') OR (status='failed' AND message_type!='video_file') LIMIT 1").fetchone():
-                return False
-            row = db.execute("SELECT * FROM qq_outbox WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
-            if row is None:
-                return False
-            if row["group_openid"] != settings["group_openid"]:
-                raise QQError("target_changed")
-            asset = self.images.read(row["asset_key"]) if row["message_type"] == "image" else None
-            if row["message_type"] == "image" and not asset:
-                self.store._update(db, qq_waiting_image=True)
+            # An unacknowledged part fences its own event. Never replay uncertain sends.
+            # Large uploads have their own worker, but must still wait for their notice.
+            lane_filter = {"any":"1", "posts":"q.message_type!='video_file'",
+                           "files":"q.message_type='video_file'"}[lane]
+            candidates = db.execute(f"""SELECT q.* FROM qq_outbox q
+                WHERE q.status='pending' AND q.group_openid=? AND {lane_filter}
+                  AND NOT EXISTS (SELECT 1 FROM qq_outbox prior WHERE prior.event_id=q.event_id
+                      AND prior.group_openid=q.group_openid AND prior.part<q.part
+                      AND prior.status NOT IN ('sent','cancelled'))
+                ORDER BY q.id""", (settings["group_openid"],))
+            waiting = False
+            for row in candidates:
+                asset = self.images.read(row["asset_key"]) if row["message_type"] == "image" else None
+                if row["message_type"] != "image" or asset:
+                    break
+                waiting = True
+                db.execute("""UPDATE image_assets SET status='pending',retry_at=0
+                              WHERE asset_key=? AND status='ready'""", (row["asset_key"],))
+            else:
+                if lane != "files" and self.store._state(db).get("qq_waiting_image", False) != waiting:
+                    self.store._update(db, qq_waiting_image=waiting)
                 return False
             video_asset = self.video_downloads.asset(row["asset_key"]) if row["message_type"] == "video_file" else None
             if row["message_type"] == "video_file" and not video_asset:
@@ -468,11 +540,16 @@ class QQQueue:
             with self.store.connect() as db:
                 db.execute("UPDATE qq_outbox SET status=?,error_code=?,updated_at=? WHERE id=?",
                            ("uncertain" if error.uncertain else "failed", error.code, now(), row["id"]))
-                self.store._update(db, qq_last_error=error.code, qq_delivery_paused=True)
+                self.store._update(db, qq_last_error=error.code, qq_delivery_paused=False)
             return False
         with self.store.connect() as db:
             db.execute("UPDATE qq_outbox SET status='sent',message_id=?,updated_at=? WHERE id=?", (message_id, now(), row["id"]))
-            self.store._update(db, qq_last_error=None, qq_last_test_error=None, qq_delivery_paused=False, qq_waiting_image=False, qq_last_sent=now())
+            if row["message_type"] == "text" and row["part"] == 1 and LOCKED_NOTICE in row["content"]:
+                db.execute("""INSERT OR IGNORE INTO qq_backfills(group_openid,post_id,placeholder_id)
+                    SELECT ?,post_id,? FROM events WHERE id=? AND event_type='new_post'
+                    AND post_id IS NOT NULL AND json_extract(details_json,'$.locked')=1""",
+                    (row["group_openid"],row["id"],row["event_id"]))
+            self.store._update(db, qq_last_error=None, qq_last_test_error=None, qq_delivery_paused=False, qq_last_sent=now())
         return True
 
     def send_test(self, api):
@@ -515,8 +592,11 @@ class QQQueue:
             sent = {row[0]: row[1] for row in db.execute("SELECT message_type,COUNT(*) FROM qq_outbox WHERE status='sent' GROUP BY message_type")}
             file_counts = {row[0]:row[1] for row in db.execute("SELECT status,COUNT(*) FROM qq_outbox WHERE message_type='video_file' GROUP BY status")}
             file_error = db.execute("SELECT error_code FROM qq_outbox WHERE message_type='video_file' AND status IN ('failed','uncertain') ORDER BY id DESC LIMIT 1").fetchone()
+            remaining = db.execute("""SELECT count(*) FROM qq_backfills WHERE group_openid=?
+                                      AND full_event_id IS NULL""", (settings["group_openid"],)).fetchone()[0]
             state = self.store._state(db)
-        result = {"appid": settings["appid"], "target_group_name": settings["target_group_name"],
+        result = {"pending_unlocks": remaining, "isolated": counts.get("uncertain",0)+counts.get("failed",0),
+                  "appid": settings["appid"], "target_group_name": settings["target_group_name"],
                   "target_group_number": settings["target_group_number"], "bound": bool(settings["group_openid"]),
                   "enabled": settings["enabled"], "secret_configured": (self.store.config.root / "secrets" / "qq_app_secret").exists(),
                   "outbox": counts, "sent_text": sent.get("text", 0), "sent_images": sent.get("image", 0),

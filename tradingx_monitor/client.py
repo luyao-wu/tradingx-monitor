@@ -126,7 +126,7 @@ class Client:
             raise FetchError("server_rejected", "网站拒绝本次读取；请检查网站状态和会员权限")
         return data
 
-    def fetch(self):
+    def fetch(self, *, anchors=(), previous_viewer=None):
         token = read_token(self.config)
         all_posts, seen = [], set()
         before = None
@@ -156,5 +156,10 @@ class Client:
                 return {"posts": all_posts, "viewer": viewer, "total": total, "pages": page, "truncated": False, "auth_configured": bool(token)}
             if not posts:
                 raise FetchError("pagination_changed", "接口返回空分页但仍声称有下一页")
+            # Stop only after reaching known history. Always walk the full catalogue
+            # on a membership transition, even if page one contains only old posts.
+            if previous_viewer == viewer and anchors and any(i in anchors for i in ids):
+                return {"posts": all_posts, "viewer": viewer, "total": total, "pages": page,
+                        "incremental": True, "truncated": False, "auth_configured": bool(token)}
             before = ids[-1]
         return {"posts": all_posts, "viewer": viewer, "total": total, "pages": page, "truncated": True, "auth_configured": bool(token)}

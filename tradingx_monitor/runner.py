@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
 import logging
@@ -43,14 +44,23 @@ def lock(config, name):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def collect(config, store, client=None):
+def collect(config, store, client=None, *, scheduled=False):
     started = now()
     try:
         with lock(config, "poll.lock"):
-            snapshot = (client or Client(config)).fetch()
+            opts = {}
+            if scheduled:
+                with store.connect() as db:
+                    state = store._state(db)
+                    stamp = state.get("last_full_poll")
+                    if stamp and 0 <= time.time() - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() < 3600:
+                        opts = dict(anchors={row[0] for row in db.execute("SELECT id FROM posts ORDER BY id DESC LIMIT 100")},
+                                    previous_viewer=state.get("viewer"))
+            snapshot = (client or Client(config)).fetch(**opts)
+            snapshot["reconcile_history"] = scheduled and not snapshot.get("incremental")
             result = store.success(snapshot, started)
             from .images import ImageArchive
-            result["images"] = ImageArchive(store).sync(snapshot["posts"])
+            result["images"] = ImageArchive(store).sync(snapshot["posts"], verify=not snapshot.get("incremental"))
         LOG.info("poll_ok posts=%s new=%s changed=%s viewer=%s baseline=%s",
                  result["posts"], result["new"], result["changed"], result["viewer"], result["baseline"])
         return result, None
@@ -83,6 +93,7 @@ def run(config, store, no_dashboard=False):
                 server = make_server(config, store)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 LOG.info("dashboard http://127.0.0.1:%s", config.port)
+            post_config = replace(config, interval_seconds=config.post_interval_seconds or config.interval_seconds)
             next_post = time.time()
             pending = store.status().get("next_poll_at")
             if pending:
@@ -95,14 +106,14 @@ def run(config, store, no_dashboard=False):
             while not stopped.is_set():
                 if time.time() >= next_post:
                     try:
-                        _, error = collect(config, store)
+                        _, error = collect(config, store, scheduled=True)
                     except Exception:
                         # Never include arbitrary exception strings or remote bodies in logs.
                         error = FetchError("internal_error", "内部错误，请检查磁盘空间、数据库和程序版本")
                         store.failure(error, now())
                         LOG.error("poll_failed code=internal_error")
                     failures = store.status().get("consecutive_failures", 0)
-                    next_post = time.time() + next_delay(config, failures, error)
+                    next_post = time.time() + next_delay(post_config, failures, error)
                     store.schedule(datetime.fromtimestamp(next_post, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
                 if not stopped.is_set() and time.time() >= next_video:
                     _, video_error = videos.poll()

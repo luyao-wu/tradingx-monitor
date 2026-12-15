@@ -29,6 +29,8 @@ from .store import encode, now
 STREAM_HOST = "customer-6chy9ubzlkinqim7.cloudflarestream.com"
 QQ_MAX_BYTES = 195_000_000
 MAX_CAPTURE_BYTES = 1_000_000_000
+# Segment cache + remux + optional transcode + 1 GiB for other services.
+DOWNLOAD_FREE_BYTES = 2 * MAX_CAPTURE_BYTES + QQ_MAX_BYTES + 1024**3
 HLS_DOWNLOAD_WORKERS = 12
 SEGMENT_TIMEOUT = 20
 SEGMENT_ATTEMPTS = 4
@@ -721,6 +723,11 @@ class VideoDownloads:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM video_download_jobs WHERE status IN ('pending','failed') AND retry_at<=? ORDER BY id LIMIT 1", (time.time(),)).fetchone()
             if not row:return False
+            if shutil.disk_usage(self.folder).free < DOWNLOAD_FREE_BYTES:
+                db.execute("""UPDATE video_download_jobs SET status='pending',error_code='low_disk',
+                              retry_at=?,updated_at=? WHERE id=?""", (time.time()+300, now(), row["id"]))
+                return False
+            started = time.monotonic()
             job = dict(row)
             db.execute("UPDATE video_download_jobs SET status='downloading',attempts=attempts+1,error_code=NULL,progress=0,updated_at=? WHERE id=?", (now(), job["id"]))
         retry_after = 0
@@ -780,6 +787,7 @@ class VideoDownloads:
             with self.store.connect() as db:
                 db.execute("UPDATE video_download_jobs SET status='ready',asset_key=?,error_code=NULL,retry_at=0,progress=100,updated_at=? WHERE id=?", (key, now(), job["id"]))
                 self.store._event(db, now(), "video_file_ready", video=video, asset_key=key)
+            self.store.record_elapsed(job["video_id"], "download", started)
             return True
         except (FetchError, VideoDownloadError) as error:
             code = error.code
@@ -809,17 +817,45 @@ class VideoDownloads:
     def status(self):
         with self.store.connect() as db:
             counts = {r[0]:r[1] for r in db.execute("SELECT status,COUNT(*) FROM video_download_jobs GROUP BY status")}
-            files, size = db.execute("SELECT COUNT(*),COALESCE(SUM(size),0) FROM video_files").fetchone()
-            latest = db.execute("SELECT id,video_id,status,progress,error_code,attempts,network_failures,retry_at,updated_at FROM video_download_jobs WHERE status!='cancelled' ORDER BY id DESC LIMIT 1").fetchone()
+            records = db.execute("SELECT * FROM video_files ORDER BY created_at DESC,video_id DESC").fetchall()
+            latest = db.execute("""SELECT id,video_id,status,progress,error_code,attempts,network_failures,retry_at,updated_at
+                                 FROM video_download_jobs WHERE status!='cancelled' ORDER BY id DESC LIMIT 1""").fetchone()
             state = self.store._state(db)
-            file = db.execute("SELECT asset_key,video_id,size,duration,width,height,has_audio,created_at FROM video_files ORDER BY created_at DESC LIMIT 1").fetchone()
-        latest_file = dict(file) if file else None
-        if latest_file:
-            latest_file["local_url"] = "/api/video-files/"+latest_file["asset_key"]
-            asset = self.asset(latest_file["asset_key"])
-            if asset:latest_file.update({k:asset[k] for k in ("number","title","display_name")})
-        return {"enabled": self.enabled(), "jobs": counts, "downloaded_files":files,"bytes":size,
-            "latest_job":dict(latest) if latest else None,"latest_file":latest_file,"worker_heartbeat":state.get("video_download_heartbeat"),"qq_max_bytes":QQ_MAX_BYTES}
+            disk_paused = db.execute("SELECT 1 FROM video_download_jobs WHERE status='pending' AND error_code='low_disk' LIMIT 1").fetchone()
+            timing = db.execute("""SELECT video_id,stage,elapsed_ms FROM video_timings
+                                   WHERE video_id=(SELECT video_id FROM video_timings ORDER BY updated_at DESC LIMIT 1)""").fetchall()
+        files, size, latest_file = 0, 0, None
+        missing, archived = [], []
+        for row in records:
+            name = row["filename"]
+            if name != row["asset_key"]+".mp4" or not re.fullmatch(r"[a-f0-9]{64}[.]mp4", name):
+                missing.append(row["video_id"])
+                continue
+            path = self.folder / name
+            try:
+                if not path.is_file() or path.stat().st_size != row["size"]:
+                    archive = self.folder / "archive" / name
+                    bucket = archived if archive.is_file() and archive.stat().st_size == row["size"] else missing
+                    bucket.append(row["video_id"])
+                    continue
+            except OSError:
+                missing.append(row["video_id"])
+                continue
+            files += 1
+            size += row["size"]
+            if latest_file is None:
+                asset = self.asset(row["asset_key"])
+                if asset:
+                    latest_file = {k:asset[k] for k in ("asset_key","video_id","size","duration","width","height",
+                                                        "has_audio","created_at","number","title","display_name")}
+                    latest_file["local_url"] = "/api/video-files/"+row["asset_key"]
+        return {"enabled": self.enabled(), "jobs": counts, "downloaded_files":files, "bytes":size,
+                "recorded_files":len(records), "missing_ids":missing, "archived_ids":archived,
+                "timing_video_id":timing[0][0] if timing else None,
+                "stage_ms":{row["stage"]:row["elapsed_ms"] for row in timing},
+                "disk_paused":bool(disk_paused),
+                "latest_job":dict(latest) if latest else None,"latest_file":latest_file,
+                "worker_heartbeat":state.get("video_download_heartbeat"),"qq_max_bytes":QQ_MAX_BYTES}
 
 
 def run_downloads(config):

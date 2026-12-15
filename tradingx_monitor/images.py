@@ -1,5 +1,6 @@
 """Archive authorized original images; never forward member credentials off-origin."""
 import hashlib
+import json
 import os
 import re
 import time
@@ -144,21 +145,30 @@ class ImageArchive:
                        (failure.code, time.time() + delay, now(), key))
         return "failed"
 
-    def sync(self, posts, limit=20):
-        keys = []
-        for post in posts:
-            for image in post["images"]:
-                try:
-                    key = self.register(post, image)
-                except FetchError:
-                    continue
-                if key and key not in keys:
-                    keys.append(key)
+    def sync(self, posts, limit=20, *, verify=True):
+        keys = {}
+        with self.store.connect() as db:
+            for post in posts:
+                for image in post["images"]:
+                    try:
+                        key = self.register(post, image, db)
+                    except FetchError:
+                        continue
+                    if key:
+                        keys[key] = None
+            # Continue retries after a post moves beyond the fast page, without
+            # reopening archived or inaccessible posts on every normal poll.
+            for row in db.execute("""SELECT a.asset_key FROM image_assets a JOIN posts p ON p.id=a.post_id
+                    WHERE a.status IN ('pending','failed') AND a.retry_at<=?
+                      AND json_extract(p.current_json,'$.locked')=0 ORDER BY a.updated_at LIMIT ?""",
+                    (time.time(), limit)):
+                keys[row[0]] = None
+            statuses = {k: db.execute("SELECT status FROM image_assets WHERE asset_key=?", (k,)).fetchone()[0]
+                        for k in keys}
         results = {"downloaded": 0, "cached": 0, "failed": 0, "deferred": 0}
         attempts = 0
         for key in keys:
-            row = self.row(key)
-            if row["status"] == "ready" and self.read(key):
+            if statuses[key] == "ready" and (not verify or self.read(key)):
                 results["cached"] += 1
                 continue
             if attempts >= limit:
@@ -171,11 +181,16 @@ class ImageArchive:
         return results
 
     def decorate(self, posts):
+        with self.store.connect() as db:
+            index = {}
+            for row in db.execute("""SELECT post_id,image_id,status,filename,asset_key,size,error_code FROM image_assets
+                                      WHERE post_id IN (SELECT value FROM json_each(?))""",
+                                  (json.dumps([p["id"] for p in posts if not p["locked"]]),)):
+                index.setdefault(row["post_id"], {})[row["image_id"]] = row
         for post in posts:
             if post["locked"]:
                 continue
-            with self.store.connect() as db:
-                rows = {r["image_id"]: dict(r) for r in db.execute("SELECT * FROM image_assets WHERE post_id=?", (post["id"],))}
+            rows = index.get(post["id"], {})
             for image in post["images"]:
                 row = rows.get(image.get("id"))
                 image["downloadStatus"] = row["status"] if row else "pending"

@@ -3,7 +3,7 @@ import asyncio
 import importlib
 import signal
 
-from .qq_push import QQAPI, QQError, QQQueue, load_settings, read_secret
+from .qq_push import QQAPI, QQError, QQQueue, SendPacer, load_settings, read_secret
 from .runner import lock
 from .store import Store, now
 
@@ -18,7 +18,9 @@ def run_qq(config):
     store = Store(config)
     queue = QQQueue(store)
     settings = load_settings(config)
-    api = QQAPI(config, settings)
+    pacer = SendPacer()
+    api = QQAPI(config, settings, pacer=pacer)
+    files_api = QQAPI(config, settings, pacer=pacer)
     secret = read_secret(config)
     # The current official API domain differs from the older SDK release.
     Route.DOMAIN = "api.bot.qq.com"
@@ -36,11 +38,14 @@ def run_qq(config):
 
     class PushClient(botpy.Client):
         task = None
+        file_task = None
 
         async def on_ready(self):
             state(qq_connection="connected", qq_last_ready=now(), qq_last_error=None)
             if self.task is None or self.task.done():
                 self.task = asyncio.create_task(self.deliver_loop())
+            if self.file_task is None or self.file_task.done():
+                self.file_task = asyncio.create_task(self.deliver_loop(files=True))
 
         async def on_resumed(self):
             state(qq_connection="connected", qq_last_ready=now())
@@ -62,12 +67,15 @@ def run_qq(config):
             except QQError as error:
                 state(qq_last_error=error.code)
 
-        async def deliver_loop(self):
+        async def deliver_loop(self, files=False):
             while True:
                 try:
-                    state(qq_heartbeat=now())
-                    await asyncio.to_thread(queue.enqueue)
-                    await asyncio.to_thread(queue.deliver_one, api)
+                    if files:
+                        await asyncio.to_thread(queue.deliver_one, files_api, "files")
+                    else:
+                        state(qq_heartbeat=now())
+                        await asyncio.to_thread(queue.enqueue)
+                        await asyncio.to_thread(queue.deliver_one, api, "posts")
                 except QQError as error:
                     state(qq_last_error=error.code)
                 except Exception:

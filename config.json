@@ -1,7 +1,8 @@
 {
   "interval_seconds": 120,
+  "post_interval_seconds": 60,
   "request_timeout": 20,
-  "max_pages": 10,
+  "max_pages": 20,
   "jitter_ratio": 0.1,
   "max_backoff_seconds": 1800,
   "port": 8765

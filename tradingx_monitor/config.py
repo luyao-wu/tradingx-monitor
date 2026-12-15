@@ -16,6 +16,7 @@ class Config:
     jitter_ratio: float = 0.1
     max_backoff_seconds: int = 1800
     port: int = 8765
+    post_interval_seconds: int = 0
 
     @property
     def database(self):
@@ -39,7 +40,7 @@ def load_config():
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError("config.json 包含未知配置项或格式不正确")
     integer_bounds = {
-        "interval_seconds": (60, 86400), "request_timeout": (1, 120),
+        "interval_seconds": (60, 86400), "post_interval_seconds": (60, 86400), "request_timeout": (1, 120),
         "max_pages": (1, 100), "max_backoff_seconds": (60, 86400),
         "port": (1024, 65535),
     }

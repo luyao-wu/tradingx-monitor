@@ -55,6 +55,30 @@ class VideoDownloadTests(unittest.TestCase):
         self.downloads.enqueue() # first activation skips old history
         self.add_job();self.assertEqual(self.complete(),1)
 
+    def test_disk_reserve_pauses_without_attempt(self):
+        self.downloads.enqueue()
+        self.add_job()
+        with patch("tradingx_monitor.video_downloads.shutil.disk_usage") as space:
+            space.return_value.free=1024
+            self.assertFalse(self.downloads.download_one())
+        current = self.downloads.status()
+        self.assertTrue(current["disk_paused"])
+        self.assertEqual(current["latest_job"]["attempts"],0)
+
+    def test_history_survives_missing_and_archived_media(self):
+        self.prepare_file()
+        state=self.downloads.status()
+        self.assertIn("download",state["stage_ms"])
+        file = self.downloads.folder / (state["latest_file"]["asset_key"] + ".mp4")
+        (file.parent / "archive").mkdir(exist_ok=True)
+        saved=file.rename(file.parent / "archive" / file.name)
+        state=self.downloads.status()
+        self.assertEqual((state["downloaded_files"],state["recorded_files"],state["bytes"]),(0,1,0))
+        self.assertEqual(state["archived_ids"],[VIDEO["id"]])
+        self.assertIsNone(state["latest_file"])
+        saved.unlink()
+        self.assertEqual(self.downloads.status()["missing_ids"],[VIDEO["id"]])
+
     def test_private_playlists_keep_audio_choose_quality_and_reject_unsafe_urls_or_drm(self):
         master='#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100000,AVERAGE-BANDWIDTH=80000,RESOLUTION=1280x720,AUDIO="a",CODECS="avc1,mp4a"\n720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=50000,RESOLUTION=640x360,AUDIO="a"\n360.m3u8\n'
         folder=self.config.root/'playlists';folder.mkdir()

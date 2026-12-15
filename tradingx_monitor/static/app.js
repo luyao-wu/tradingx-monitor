@@ -46,6 +46,8 @@ async function refresh() {
     $('imageStatus').textContent=`原图已保存 ${images.counts.ready??0}/${images.total} 张 · ${(images.bytes/1024/1024).toFixed(2)} MiB${images.counts.failed?' · '+images.counts.failed+' 张下载失败，自动重试':''}${images.counts.pending?' · '+images.counts.pending+' 张等待下载':''}`;
     $('videoStatus').textContent=!video.initialized?'等待建立基线':video.last_error?'视频检查异常':video.healthy?(qq.video_notifications_enabled?'监控中 · 群通知已启用':'目录正常 · 群通知未启用'):'等待检查 / 数据已过期';
     $('videoDetails').textContent=`已记录 ${video.stored_videos} 条视频 · 最近检查 ${formatTime(video.last_success)}${video.next_check?' · 下次 '+formatTime(video.next_check*1000):''} · 视频通知累计已发 ${qq.sent_videos??0} 条${qq.video_last_test?' · 群通知测试已通过':''}${video.last_error?' · '+video.last_error:''}`;
+    if(qq.pending_unlocks) $('qqDetails').textContent+=' · 等待会员恢复 '+qq.pending_unlocks+' 帖';
+    if(qq.isolated) $('qqDetails').textContent+=' · 需核对 '+qq.isolated+' 条，其他消息继续发送';
     const latest=video.latest;
     if(latest) {
       const link=node('a',`最新：${latest.number?'第 '+latest.number+' 期 · ':''}${latest.title}${latest.duration?' · '+latest.duration:''}`);
@@ -53,6 +55,17 @@ async function refresh() {
     } else $('latestVideo').textContent='首次建立基线后，只通知新视频。旧视频资料会在本地更新。';
     const download=video.downloads;
     $('videoDownloadStatus').textContent=download?.enabled?`自动下载已启用 · 已保存 ${download.downloaded_files} 个 MP4 · 群内已发 ${qq.sent_video_files??0} 个 · 下载中 ${download.jobs.downloading??0} · 待下载 ${download.jobs.pending??0}${download.latest_job?.status==='downloading'?' · 当前进度 '+download.latest_job.progress.toFixed(0)+'%':''}${download.jobs.failed?' · 下载失败 '+download.jobs.failed+' 个（自动重试）':''}${download.jobs.exhausted?' · 网络重试已用完 '+download.jobs.exhausted+' 个':''}${qq.video_file_error?' · 文件发送待检查 '+qq.video_file_error:''}`:'视频文件自动下载未启用。';
+    if(download) {
+      const details=$('videoDownloadStatus');
+      details.textContent+=' · 历史记录 '+download.recorded_files+' 个 · 归档 '+download.archived_ids.length+' 个';
+      if(download.missing_ids.length) details.textContent+=' · 原路径缺失或大小异常 '+download.missing_ids.length+' 个';
+      if(download.disk_paused) details.textContent+=' · 磁盘空间不足，5 分钟后重试';
+      if(download.timing_video_id) {
+        const labels={download:'下载',transcription:'转录',digest:'摘要',telegram:'发送'};
+        details.textContent+=' · #'+download.timing_video_id+' '+Object.entries(download.stage_ms)
+          .map(([key,ms])=>labels[key]+' '+(ms/1000).toFixed(1)+' 秒').join(' / ');
+      }
+    }
     const file=download?.latest_file;
     if(file){const link=node('a',`${file.display_name||'已下载视频 #'+file.video_id} · ${file.width}×${file.height} · ${(file.size/1000000).toFixed(1)} MB · 打开 MP4`);link.href=localPath(file.local_url);link.target='_blank';link.rel='noopener noreferrer';$('videoDownloadLatest').replaceChildren(link);}
     else $('videoDownloadLatest').textContent='';
@@ -61,7 +74,8 @@ async function refresh() {
     $('health').textContent=state.healthy?'采集运行正常':state.last_error?'采集异常':'等待采集 / 数据已过期';
     $('health').className=`badge${state.healthy?'':' error'}`;
     $('count').textContent=state.stored_posts; $('readable').textContent=state.readable_archived_posts;
-    $('coverage').textContent=`原站当前 ${state.source_total??'—'} 条 · ${state.truncated?'分页未覆盖全部':'已完成本轮分页'}`;
+    $('coverage').textContent=`原站当前 ${state.source_total??'—'} 条 · ${state.truncated?'分页未覆盖全部':state.incremental?'增量检查':'完整检查'}`;
+    if(state.last_full_poll) $('coverage').textContent+=' · 最近完整扫描 '+formatTime(state.last_full_poll);
     $('access').textContent=`当前权限：${state.viewer??'未知'}${state.auth_configured?' · 已配置凭据':' · 尚未接入会员'}`;
     $('success').textContent=formatTime(state.last_success);
     $('next').textContent=state.next_poll_at?`下次检查 ${formatTime(state.next_poll_at)}`:'当前未安排下一轮（可能为单次采集）';
