@@ -111,28 +111,29 @@ class VideoTests(unittest.TestCase):
         self.assertEqual([e['type'] for e in self.store.events()],['video_baseline'])
 
     def test_tradingx_backoff_does_not_starve_independent_video_checks(self):
-        clock=[time.time()];due=[clock[0]]
-        class StopAfterTwoWaits:
-            stopped=False
-            waits=0
-            def is_set(self):return self.stopped
-            def set(self):self.stopped=True
-            def wait(self,seconds):
-                clock[0]+=seconds;self.waits+=1
-                if self.waits>=2:self.stopped=True
-        event=StopAfterTwoWaits()
-        video_monitor=Mock();video_monitor.status.side_effect=lambda:{'next_check':due[0]}
-        def poll_video():due[0]=clock[0]+60;return {},None
-        video_monitor.poll.side_effect=poll_video
+        import threading
+        event=threading.Event()
+        blocking=threading.Event()
+        monitor=Mock()
+        monitor.status.return_value={'next_check':0}
+        def poll_video():
+            if blocking.wait(2) and monitor.poll.call_count>=2:
+                event.set()
+            return {},None
+        monitor.poll.side_effect=poll_video
+        def slow_post(*args,**kwargs):
+            blocking.set()
+            event.wait(4)
+            event.set()
+            return None,FetchError("network_error","unavailable")
         self.store.failure(FetchError('network_error','无法连接'),now())
-        with patch('tradingx_monitor.videos.VideoMonitor',return_value=video_monitor), \
-             patch('tradingx_monitor.runner.threading.Event',return_value=event), \
-             patch('tradingx_monitor.runner.signal.signal'), \
-             patch('tradingx_monitor.runner.time.time',side_effect=lambda:clock[0]), \
-             patch('tradingx_monitor.runner.collect',return_value=(None,FetchError('network_error','无法连接'))) as collect:
+        with patch("tradingx_monitor.videos.VideoMonitor",return_value=monitor), \
+             patch("tradingx_monitor.runner.threading",Event=lambda:event,Thread=threading.Thread), \
+             patch("tradingx_monitor.runner.signal.signal"), \
+             patch("tradingx_monitor.runner.collect",side_effect=slow_post) as collect:
             run(self.config,self.store,no_dashboard=True)
         self.assertEqual(collect.call_count,1)
-        self.assertEqual(video_monitor.poll.call_count,2)
+        self.assertEqual(monitor.poll.call_count,2)
 
 
 if __name__=='__main__':unittest.main()

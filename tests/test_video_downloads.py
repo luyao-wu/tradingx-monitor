@@ -78,6 +78,11 @@ class VideoDownloadTests(unittest.TestCase):
         self.assertIsNone(state["latest_file"])
         saved.unlink()
         self.assertEqual(self.downloads.status()["missing_ids"],[VIDEO["id"]])
+        marker = saved.with_suffix(".mp4.json")
+        marker.write_text(json.dumps(dict(size=len(CONTENT),sha256=hashlib.sha256(CONTENT).hexdigest())))
+        self.assertEqual(self.downloads.status()["archived_ids"],[VIDEO["id"]])
+        marker.write_text("invalid")
+        self.assertEqual(self.downloads.status()["missing_ids"],[VIDEO["id"]])
 
     def test_private_playlists_keep_audio_choose_quality_and_reject_unsafe_urls_or_drm(self):
         master='#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=100000,AVERAGE-BANDWIDTH=80000,RESOLUTION=1280x720,AUDIO="a",CODECS="avc1,mp4a"\n720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=50000,RESOLUTION=640x360,AUDIO="a"\n360.m3u8\n'
@@ -215,6 +220,33 @@ class VideoDownloadTests(unittest.TestCase):
         api.send_video.side_effect=QQError('network_error',True)
         self.assertFalse(queue.deliver_one(api));self.assertFalse(queue.deliver_one(api))
         self.assertEqual(queue.status()['video_file_outbox'],{'uncertain':1})
+
+    def test_local_read_failure_is_final_and_does_not_stick_in_sending(self):
+        self.prepare_file()
+        queue = QQQueue(self.store)
+        with self.store.connect() as db:
+            self.store._update(db,qq_event_cursor=db.execute('SELECT MAX(id) FROM events').fetchone()[0])
+        queue.enqueue()
+        api = Mock()
+        api.send_video.side_effect = FileNotFoundError()
+        self.assertFalse(queue.deliver_one(api,'files'))
+        self.assertEqual(queue.status()['video_file_outbox'],{'failed':1})
+        self.assertEqual(queue.status()['video_file_error'],'video_file_read_failed')
+        self.assertIsNone(queue.status()['sending_age'])
+        queue.recover()
+        self.assertFalse(queue.deliver_one(api,'files'))
+        self.assertEqual(api.send_video.call_count,1)
+
+    def test_checksum_failure_prevents_any_upload(self):
+        opener = MagicMock()
+        api = QQAPI(self.config,opener=opener)
+        path = self.config.root/'movie.mp4'
+        for size in (3,3600000):
+            path.write_bytes(b'v'*size)
+            with self.assertRaises(QQError) as error:
+                api.send_video('opaque_group','episode.mp4',path,expected_sha256='a'*64)
+            self.assertEqual(error.exception.code,'video_file_checksum_failed')
+        opener.open.assert_not_called()
 
     def test_video_upload_streams_chunks_without_authorization_to_storage_and_checks_ack(self):
         path=self.config.root/'movie.mp4';data=b'x'*3_600_000;path.write_bytes(data)

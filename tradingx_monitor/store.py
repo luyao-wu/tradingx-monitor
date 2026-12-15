@@ -75,6 +75,10 @@ class Store:
                 CREATE TABLE IF NOT EXISTS video_timings (
                     video_id INTEGER NOT NULL, stage TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
                     updated_at TEXT NOT NULL, PRIMARY KEY(video_id,stage));
+                CREATE TABLE IF NOT EXISTS asr_windows (
+                    asset_key TEXT NOT NULL, signature TEXT NOT NULL, start_frame INTEGER NOT NULL,
+                    end_frame INTEGER NOT NULL, total_frames INTEGER NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY(asset_key,start_frame));
                 CREATE INDEX IF NOT EXISTS revisions_post ON revisions(post_id, id);
             """)
         config.database.chmod(0o600)

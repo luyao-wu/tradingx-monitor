@@ -63,6 +63,23 @@ class QQPushTests(unittest.TestCase):
         self.assertFalse(self.queue.deliver_one(api))
         self.assertTrue(self.queue.status()["waiting_image"])
 
+    def test_backfill_status_only_complete_when_receipt_arrives(self):
+        self.ingest([])
+        self.bind()
+        self.ingest([post(1),post(2)])
+        api=Mock()
+        api.send.side_effect=["ok","ok","ok",QQError("lost",True)]
+        self.queue.enqueue()
+        self.queue.deliver_one(api)
+        self.queue.deliver_one(api)
+        self.assertEqual(self.queue.status()["backfills"]["waiting"],2)
+        self.ingest([post(1,"body"),post(2,"more")])
+        self.queue.enqueue()
+        self.assertEqual(self.queue.status()["backfills"]["sending"],2)
+        self.queue.deliver_one(api)
+        self.queue.deliver_one(api)
+        self.assertEqual(self.queue.status()["backfills"],{"waiting":0,"sending":0,"delivered":1,"uncertain":1,"failed":0})
+
     def test_uncertain_placeholder_does_not_block_or_trigger_unlock(self):
         self.ingest([])
         self.bind()

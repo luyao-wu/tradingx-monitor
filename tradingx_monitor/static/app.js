@@ -47,6 +47,12 @@ async function refresh() {
     $('videoStatus').textContent=!video.initialized?'等待建立基线':video.last_error?'视频检查异常':video.healthy?(qq.video_notifications_enabled?'监控中 · 群通知已启用':'目录正常 · 群通知未启用'):'等待检查 / 数据已过期';
     $('videoDetails').textContent=`已记录 ${video.stored_videos} 条视频 · 最近检查 ${formatTime(video.last_success)}${video.next_check?' · 下次 '+formatTime(video.next_check*1000):''} · 视频通知累计已发 ${qq.sent_videos??0} 条${qq.video_last_test?' · 群通知测试已通过':''}${video.last_error?' · '+video.last_error:''}`;
     if(qq.pending_unlocks) $('qqDetails').textContent+=' · 等待会员恢复 '+qq.pending_unlocks+' 帖';
+    if(qq.backfills && Object.values(qq.backfills).some(Boolean)){
+      const b=qq.backfills;
+      $('qqDetails').textContent+=' · 补发中 '+b.sending+' 帖 · 补发完成 '+b.delivered+' 帖 · 失败 '+b.failed+' 帖 · 待核实 '+b.uncertain+' 帖';
+    }
+    if(qq.image_age>600) $('qqDetails').textContent+=' · 有配图等待超过 10 分钟';
+    if(qq.sending_age>900) $('qqDetails').textContent+=' · 有发送任务超过 15 分钟，请核实回执';
     if(qq.isolated) $('qqDetails').textContent+=' · 需核对 '+qq.isolated+' 条，其他消息继续发送';
     const latest=video.latest;
     if(latest) {
@@ -60,6 +66,14 @@ async function refresh() {
       details.textContent+=' · 历史记录 '+download.recorded_files+' 个 · 归档 '+download.archived_ids.length+' 个';
       if(download.missing_ids.length) details.textContent+=' · 原路径缺失或大小异常 '+download.missing_ids.length+' 个';
       if(download.disk_paused) details.textContent+=' · 磁盘空间不足，5 分钟后重试';
+      const job=download.summary;
+      if(job?.status){
+        const phase={transcription:'语音转录',digest:'生成摘要',telegram:'发送摘要'};
+        const status={sent:'已送达',failed:'失败',uncertain:'待核实',sending:'发送中',pending:'处理中',ready:'待发送'};
+        const pct=job.phase==='transcription' && job.status==='pending'?' '+(job.percent??0)+'%':'';
+        details.textContent+=' · #'+job.video_id+' '+(job.status==='sent'?'摘要':phase[job.phase]??'摘要')+' '+(status[job.status]??job.status)+pct;
+        if(job.retry_at*1000>Date.now() && ['pending','ready'].includes(job.status)) details.textContent+=' · 重试时间 '+formatTime(job.retry_at*1000);
+      }
       if(download.timing_video_id) {
         const labels={download:'下载',transcription:'转录',digest:'摘要',telegram:'发送'};
         details.textContent+=' · #'+download.timing_video_id+' '+Object.entries(download.stage_ms)

@@ -87,7 +87,7 @@ def settings_for(config):
         raise SummaryError("invalid_summary_settings") from None
 
 
-def transcript_for(path, duration, settings):
+def transcript_for(path, duration, settings, *, checkpoint=()):
     if not 1 <= duration <= MAX_VIDEO_SECONDS:
         raise SummaryError("summary_duration_limit")
     timeout = max(180, min(14400, duration * 3 + 60))
@@ -96,7 +96,7 @@ def transcript_for(path, duration, settings):
         try:
             result = subprocess.run(
                 [str(settings["faster_whisper_python"]), str(Path(__file__).with_name("faster_whisper_worker.py")),
-                 str(settings["faster_whisper_model"]), str(path)],
+                 str(settings["faster_whisper_model"]), str(path), *map(str,checkpoint)],
                 env={**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONNOUSERSITE": "1"},
                 check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
             )
@@ -112,6 +112,8 @@ def transcript_for(path, duration, settings):
                     raise ValueError
                 last_start = start
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            if isinstance(error,subprocess.CalledProcessError) and error.returncode == -signal.SIGTERM:
+                raise SummaryError("transcription_interrupted") from None
             print(f"faster_whisper_fallback error={type(error).__name__}", file=sys.stderr, flush=True)
         else:
             print(f"transcript_ready engine=faster_whisper seconds={time.monotonic() - started:.1f}", flush=True)
@@ -479,7 +481,7 @@ class Summaries:
                 target TEXT, text_id INTEGER, document_id INTEGER, updated_at TEXT NOT NULL
             )""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(video_summary_jobs)").fetchall()}
-            for name in ("digest_json", "transcript_doc", "keyframes_json", "delivery_state"):
+            for name in ("digest_json", "transcript_doc", "keyframes_json", "delivery_state", "phase"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE video_summary_jobs ADD COLUMN {name} TEXT")
 
@@ -532,6 +534,7 @@ class Summaries:
                 self.analyze(job, settings)
             else:
                 started = time.monotonic()
+                self.update(key,phase="telegram")
                 self.deliver(job, telegram, api)
                 self.store.record_elapsed(json.loads(job["video_json"])["id"], "telegram", started)
         except SummaryError as error:
@@ -561,10 +564,18 @@ class Summaries:
         video_file, video_path = self._video_file(key)
         video = json.loads(job["video_json"])
         started = time.monotonic()
-        segments = json.loads(job["transcript"]) if job["transcript"] else transcript_for(video_path, video_file["duration"], settings)
-        if not job["transcript"]:
-            self.update(key, transcript=encode(segments))
+        if job["transcript"]:
+            segments = json.loads(job["transcript"])
+        else:
+            self.update(key,phase="transcription")
+            checkpoint = (self.store.config.database,key,job["checksum"])
+            segments = transcript_for(video_path,video_file["duration"],settings,checkpoint=checkpoint)
+            with self.store.connect() as db:
+                db.execute("UPDATE video_summary_jobs SET transcript=?,updated_at=? WHERE asset_key=?",
+                           (encode(segments),now(),key))
+                db.execute("DELETE FROM asr_windows WHERE asset_key=?",(key,))
             self.store.record_elapsed(video["id"], "transcription", started)
+        self.update(key,phase="digest")
         started = time.monotonic()
         digest = request_digest(video["title"], segments, settings)
         self.store.record_elapsed(video["id"], "digest", started)
@@ -573,6 +584,7 @@ class Summaries:
         self.update(
             key,
             status="ready",
+            phase="telegram",
             summary=text,
             document=document,
             digest_json=encode(digest),

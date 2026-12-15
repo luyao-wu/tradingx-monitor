@@ -79,6 +79,24 @@ def next_delay(config, failures, error=None):
     return max(60, config.interval_seconds * random.uniform(1 - config.jitter_ratio, 1 + config.jitter_ratio))
 
 
+def poll_videos(videos, stopped):
+    # This schedule is independent of pagination and image downloads.
+    while not stopped.is_set():
+        try:
+            due = videos.status().get("next_check") or time.time()
+            if stopped.wait(max(0, due-time.time())):
+                return
+            _, error = videos.poll()
+            if error:
+                LOG.warning("video_poll_failed code=%s",error.code)
+            if stopped.wait(1):
+                return
+        except Exception:
+            LOG.error("video_poll_failed code=internal_error")
+            if stopped.wait(15):
+                return
+
+
 def run(config, store, no_dashboard=False):
     from .web import make_server
     from .videos import VideoMonitor
@@ -86,7 +104,7 @@ def run(config, store, no_dashboard=False):
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
     with lock(config, "run.lock"):
-        server = None
+        server = video_thread = None
         try:
             videos = VideoMonitor(store)
             if not no_dashboard:
@@ -102,7 +120,9 @@ def run(config, store, no_dashboard=False):
                     next_post = wait_until.timestamp()
                 except (ValueError, TypeError):
                     pass
-            next_video = videos.status().get("next_check") or time.time()
+            video_thread = threading.Thread(target=poll_videos, args=(videos,stopped),
+                                            name="video-catalogue",daemon=True)
+            video_thread.start()
             while not stopped.is_set():
                 if time.time() >= next_post:
                     try:
@@ -115,13 +135,11 @@ def run(config, store, no_dashboard=False):
                     failures = store.status().get("consecutive_failures", 0)
                     next_post = time.time() + next_delay(post_config, failures, error)
                     store.schedule(datetime.fromtimestamp(next_post, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))
-                if not stopped.is_set() and time.time() >= next_video:
-                    _, video_error = videos.poll()
-                    if video_error:
-                        LOG.warning("video_poll_failed code=%s", video_error.code)
-                    next_video = max(time.time() + 1, videos.status().get("next_check") or time.time() + 10)
-                stopped.wait(max(0, min(next_post, next_video) - time.time()))
+                stopped.wait(max(0, next_post-time.time()))
         finally:
+            stopped.set()
+            if video_thread:
+                video_thread.join(timeout=config.request_timeout+2)
             if server:
                 server.shutdown()
                 server.server_close()

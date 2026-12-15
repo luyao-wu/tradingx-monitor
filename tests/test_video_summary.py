@@ -137,6 +137,25 @@ class SummaryTests(unittest.TestCase):
         parts.extend(window_transcript([second], 86, 90, 180))
         self.assertEqual(parts, [{"start": 89600, "text": "关键"}, {"start": 90000, "text": "价位"}])
 
+    def test_resume_window_cache_rejects_changed_source_and_clears_after_commit(self):
+        from tradingx_monitor.faster_whisper_worker import WindowCache
+        self.queue.enqueue()
+        key = self.video(200)
+        self.queue.enqueue()
+        self.queue.update(key,phase='transcription')
+        def cache(signature):
+            return WindowCache(self.store.config.database,key,signature,200)
+        cache('original').save(0,100,self.transcript)
+        self.assertEqual(cache('original').load(0,100),self.transcript)
+        self.assertIsNone(cache('original').load(100,200))
+        self.assertIsNone(cache('different').load(0,100))
+        self.assertEqual(self.downloads.status()['summary']['percent'],50)
+        with patch("tradingx_monitor.video_summary.transcript_for",return_value=self.transcript), \
+             patch("tradingx_monitor.video_summary.request_digest",return_value=self.digest):
+            self.queue.advance({},self.telegram,self.api)
+        self.assertIsNone(cache('original').load(0,100))
+        self.assertEqual(self.downloads.status()['summary']['phase'],'telegram')
+
     def test_only_new_ready_video_is_automatically_summarized(self):
         self.video(100)
         self.queue.enqueue()

@@ -123,3 +123,9 @@ python3 -m unittest discover -s tests -v
 站点适配依据其公开前端及正常授权接口。视频下载思路参考 [Deal-Data](https://github.com/luyao-wu/Deal-Data) 的 HLS → FFmpeg 方案，本仓库未捆绑其下载脚本。Python、FFmpeg、QQ SDK 等依赖遵循各自许可证；程序调用系统安装的 FFmpeg。
 
 本仓库暂未指定开源许可证。源码公开可见不等于授予任意修改、再分发或商用授权；授权范围请与维护者确认。[GitHub 关于许可证的说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
+
+### 任务恢复与监控
+
+视频目录由独立线程定时轮询。QQ 文件上传校验与上传准备共享一次文件读取，上传前后核对文件身份。发送前的本地文件读取失败进入失败清单，平台是否已接受仍不明确的消息保留为待核实。面板分别展示等待补发、发送中、已送达、失败和待核实。
+
+语音转录按 90 秒窗口完成后写入 SQLite。输入文件、模型、窗口及解码参数未变时可从已完成的窗口继续。完整转录落库后删除中间分段。保留 CPU 双线程单工作进程、INT8、beam size 5 和 4 秒边界重叠。媒体隔离或经双份备份验证后归档时保留记录，不触发重新发送。

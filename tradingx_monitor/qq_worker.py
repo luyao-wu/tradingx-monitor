@@ -20,7 +20,7 @@ def run_qq(config):
     settings = load_settings(config)
     pacer = SendPacer()
     api = QQAPI(config, settings, pacer=pacer)
-    files_api = QQAPI(config, settings, pacer=pacer)
+    files_api = QQAPI(config, settings, pacer=pacer, auth=api)
     secret = read_secret(config)
     # The current official API domain differs from the older SDK release.
     Route.DOMAIN = "api.bot.qq.com"

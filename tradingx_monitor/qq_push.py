@@ -129,8 +129,10 @@ class SendPacer:
 
 
 class QQAPI:
-    def __init__(self, config, settings=None, opener=None, pacer=None):
+    def __init__(self, config, settings=None, opener=None, pacer=None, auth=None):
         self.pacer = pacer
+        self.auth = auth or self
+        self.token_lock = threading.RLock()
         self.config = config
         self.settings = settings or load_settings(config)
         self.opener = opener or build_opener(NoRedirect())
@@ -157,8 +159,10 @@ class QQAPI:
                 code = code if type(code) is int else error.code
             except (ValueError, AttributeError):
                 code = error.code
-            if error.code == 401:
-                self.token = None
+            if error.code == 401 and authenticated:
+                with self.auth.token_lock:
+                    if headers["Authorization"] == "QQBot " + (self.auth.token or ""):
+                        self.auth.token = None
             raise QQError(code) from None
         except (URLError, OSError, TimeoutError):
             raise QQError("network_error", sending) from None
@@ -178,6 +182,10 @@ class QQAPI:
         return payload
 
     def access_token(self):
+        with self.auth.token_lock:
+            return self.auth._access_token()
+
+    def _access_token(self):
         if self.token and time.time() < self.token_until:
             return self.token
         data = self._request("/app/getAppAccessToken", {"appId": self.settings["appid"],
@@ -262,25 +270,33 @@ class QQAPI:
             raise QQError("send_ack_missing", True)
         return sent["id"]
 
-    def send_video(self, group_openid, filename, path, caption=""):
+    def send_video(self, group_openid, filename, path, caption="", *, expected_sha256=None):
         from .video_downloads import QQ_MAX_BYTES
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", group_openid) or group_openid == self.settings["target_group_number"]:
             raise QQError("group_not_bound")
-        path = Path(path);size = path.stat().st_size
+        path = Path(path)
+        source = path.stat()
+        size = source.st_size
         if not 0 < size <= QQ_MAX_BYTES:raise QQError("video_too_large_for_qq")
         # QQ's >30 MB video soft limit becomes a file; keep the complete readable MP4.
         file_type = 2 if size <= 30_000_000 else 4
         group_path = "/v2/groups/" + quote(group_openid, safe="")
         body = {"file_type":file_type,"file_name":filename,"srv_send_msg":False}
         if size <= 3_500_000:
-            body["file_data"] = base64.b64encode(path.read_bytes()).decode("ascii")
+            data = path.read_bytes()
+            if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+                raise QQError("video_file_checksum_failed")
+            body["file_data"] = base64.b64encode(data).decode("ascii")
         else:
             md5, sha1, first_md5 = hashlib.md5(), hashlib.sha1(), hashlib.md5()
+            sha256 = hashlib.sha256()
             remaining = 10002432
             with path.open("rb") as handle:
                 for chunk in iter(lambda:handle.read(1024 * 1024),b""):
-                    md5.update(chunk);sha1.update(chunk)
+                    md5.update(chunk);sha1.update(chunk);sha256.update(chunk)
                     if remaining > 0:first_md5.update(chunk[:remaining]);remaining -= len(chunk)
+            if expected_sha256 and sha256.hexdigest() != expected_sha256:
+                raise QQError("video_file_checksum_failed")
             prepared = self._request(group_path + "/upload_prepare", {"file_type":file_type,"file_name":filename,
                 "file_size":str(size),"md5":md5.hexdigest(),"sha1":sha1.hexdigest(),"md5_10m":first_md5.hexdigest()})
             upload_id, parts = prepared.get("upload_id"), prepared.get("parts")
@@ -308,6 +324,9 @@ class QQAPI:
                     offset += len(chunk)
             if offset != size:raise QQError("incomplete_video_upload")
             body["upload_id"] = upload_id
+        after = path.stat()
+        if (after.st_ino,after.st_size,after.st_mtime_ns) != (source.st_ino,size,source.st_mtime_ns):
+            raise QQError("video_file_changed")
         uploaded = self._request(group_path+"/files",body,timeout=60)
         info = uploaded.get("file_info")
         if not isinstance(info,str) or not info:raise QQError("video_upload_ack_missing")
@@ -521,7 +540,10 @@ class QQQueue:
                 if lane != "files" and self.store._state(db).get("qq_waiting_image", False) != waiting:
                     self.store._update(db, qq_waiting_image=waiting)
                 return False
-            video_asset = self.video_downloads.asset(row["asset_key"]) if row["message_type"] == "video_file" else None
+            try:
+                video_asset = self.video_downloads.asset(row["asset_key"]) if row["message_type"] == "video_file" else None
+            except OSError:
+                video_asset = None
             if row["message_type"] == "video_file" and not video_asset:
                 db.execute("UPDATE qq_outbox SET status='failed',error_code='video_file_missing',updated_at=? WHERE id=?",(now(),row["id"]))
                 return False
@@ -530,13 +552,17 @@ class QQQueue:
             if row["message_type"] == "image":
                 message_id = api.send_image(row["group_openid"], asset[2], asset[0], row["content"])
             elif row["message_type"] == "video_file":
-                from .video_downloads import sha256_file
-                if sha256_file(video_asset["path"]) != video_asset["sha256"]:raise QQError("video_file_checksum_failed")
-                filename = video_asset["display_name"]
-                message_id = api.send_video(row["group_openid"],filename,video_asset["path"],row["content"])
+                try:
+                    message_id = api.send_video(row["group_openid"],video_asset["display_name"],
+                        video_asset["path"],row["content"],expected_sha256=video_asset["sha256"])
+                except OSError as error:
+                    # QQAPI wraps network errors. A local file read failed before the final request.
+                    raise QQError("video_file_read_failed") from error
             else:
                 message_id = api.send(row["group_openid"], row["content"])
-        except QQError as error:
+        except Exception as failure:
+            # No automatic replay after an ambiguous transport failure.
+            error = failure if isinstance(failure, QQError) else QQError("delivery_interrupted", True)
             with self.store.connect() as db:
                 db.execute("UPDATE qq_outbox SET status=?,error_code=?,updated_at=? WHERE id=?",
                            ("uncertain" if error.uncertain else "failed", error.code, now(), row["id"]))
@@ -592,10 +618,27 @@ class QQQueue:
             sent = {row[0]: row[1] for row in db.execute("SELECT message_type,COUNT(*) FROM qq_outbox WHERE status='sent' GROUP BY message_type")}
             file_counts = {row[0]:row[1] for row in db.execute("SELECT status,COUNT(*) FROM qq_outbox WHERE message_type='video_file' GROUP BY status")}
             file_error = db.execute("SELECT error_code FROM qq_outbox WHERE message_type='video_file' AND status IN ('failed','uncertain') ORDER BY id DESC LIMIT 1").fetchone()
+            timing = db.execute("""SELECT
+                MAX(CASE WHEN status='sending' THEN unixepoch('now')-unixepoch(updated_at) END) sending_age,
+                MAX(CASE WHEN status='pending' THEN unixepoch('now')-unixepoch(updated_at) END) pending_age,
+                MAX(CASE WHEN status='pending' AND message_type='image' THEN unixepoch('now')-unixepoch(updated_at) END) image_age
+                FROM qq_outbox WHERE group_openid=?""",(settings["group_openid"],)).fetchone()
+            phases = {"waiting":0,"sending":0,"delivered":0,"failed":0,"uncertain":0}
+            for item in db.execute("""SELECT b.post_id,b.full_event_id,COUNT(q.id) parts,
+                        sum(q.status='sent') delivered,sum(q.status='uncertain') uncertain,
+                        sum(q.status IN ('failed','cancelled')) failed
+                    FROM qq_backfills b LEFT JOIN qq_outbox q ON q.group_openid=b.group_openid AND q.event_id=b.full_event_id
+                    WHERE b.group_openid=? GROUP BY b.post_id""",(settings["group_openid"],)):
+                phase = ("waiting" if item["full_event_id"] is None else
+                         "uncertain" if item["uncertain"] else
+                         "failed" if item["failed"] or not item["parts"] else
+                         "delivered" if item["delivered"]==item["parts"] else "sending")
+                phases[phase] += 1
             remaining = db.execute("""SELECT count(*) FROM qq_backfills WHERE group_openid=?
                                       AND full_event_id IS NULL""", (settings["group_openid"],)).fetchone()[0]
             state = self.store._state(db)
-        result = {"pending_unlocks": remaining, "isolated": counts.get("uncertain",0)+counts.get("failed",0),
+        result = {"backfills":phases, "pending_age":timing["pending_age"],"image_age":timing["image_age"],
+                  "sending_age":timing["sending_age"],"pending_unlocks": remaining, "isolated": counts.get("uncertain",0)+counts.get("failed",0),
                   "appid": settings["appid"], "target_group_name": settings["target_group_name"],
                   "target_group_number": settings["target_group_number"], "bound": bool(settings["group_openid"]),
                   "enabled": settings["enabled"], "secret_configured": (self.store.config.root / "secrets" / "qq_app_secret").exists(),

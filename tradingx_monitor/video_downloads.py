@@ -821,6 +821,16 @@ class VideoDownloads:
             latest = db.execute("""SELECT id,video_id,status,progress,error_code,attempts,network_failures,retry_at,updated_at
                                  FROM video_download_jobs WHERE status!='cancelled' ORDER BY id DESC LIMIT 1""").fetchone()
             state = self.store._state(db)
+            summary = {}
+            if db.execute("SELECT 1 FROM pragma_table_info('video_summary_jobs') WHERE name='phase'").fetchone():
+                row = db.execute("""SELECT j.status,j.phase,j.updated_at,j.retry_at,f.video_id,j.attempts,
+                                  CASE WHEN j.phase='transcription' THEN
+                                   (SELECT round(100.0*sum(end_frame-start_frame)/max(total_frames),1)
+                                    FROM asr_windows WHERE asset_key=j.asset_key) END AS percent
+                                  FROM video_summary_jobs j JOIN video_files f USING(asset_key)
+                                  ORDER BY (j.status in ('pending','ready','sending')) DESC, j.updated_at DESC,j.rowid DESC LIMIT 1""").fetchone()
+                summary = dict(row) if row else {}
+                summary["counts"] = dict(db.execute("SELECT status,count(*) FROM video_summary_jobs GROUP BY status"))
             disk_paused = db.execute("SELECT 1 FROM video_download_jobs WHERE status='pending' AND error_code='low_disk' LIMIT 1").fetchone()
             timing = db.execute("""SELECT video_id,stage,elapsed_ms FROM video_timings
                                    WHERE video_id=(SELECT video_id FROM video_timings ORDER BY updated_at DESC LIMIT 1)""").fetchall()
@@ -835,8 +845,15 @@ class VideoDownloads:
             try:
                 if not path.is_file() or path.stat().st_size != row["size"]:
                     archive = self.folder / "archive" / name
-                    bucket = archived if archive.is_file() and archive.stat().st_size == row["size"] else missing
-                    bucket.append(row["video_id"])
+                    kept = archive.is_file() and archive.stat().st_size == row["size"]
+                    marker = archive.with_suffix(".mp4.json")
+                    if not kept and marker.is_file() and marker.stat().st_size < 2048:
+                        try:
+                            record = json.loads(marker.read_text())
+                            kept = isinstance(record,dict) and record.get("sha256")==row["sha256"] and record.get("size")==row["size"]
+                        except (ValueError,UnicodeError):
+                            pass
+                    (archived if kept else missing).append(row["video_id"])
                     continue
             except OSError:
                 missing.append(row["video_id"])
@@ -850,7 +867,7 @@ class VideoDownloads:
                                                         "has_audio","created_at","number","title","display_name")}
                     latest_file["local_url"] = "/api/video-files/"+row["asset_key"]
         return {"enabled": self.enabled(), "jobs": counts, "downloaded_files":files, "bytes":size,
-                "recorded_files":len(records), "missing_ids":missing, "archived_ids":archived,
+                "summary":summary, "recorded_files":len(records), "missing_ids":missing, "archived_ids":archived,
                 "timing_video_id":timing[0][0] if timing else None,
                 "stage_ms":{row["stage"]:row["elapsed_ms"] for row in timing},
                 "disk_paused":bool(disk_paused),
