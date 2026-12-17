@@ -15,7 +15,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 from zoneinfo import ZoneInfo
 
-from .client import FetchError, NoRedirect
+from .client import FetchError, NoRedirect, network_kind
 from .images import ImageArchive, MAX_IMAGE_BYTES
 from .store import encode, now
 from .video_delivery import VideoDelivery
@@ -164,8 +164,10 @@ class QQAPI:
                     if headers["Authorization"] == "QQBot " + (self.auth.token or ""):
                         self.auth.token = None
             raise QQError(code) from None
-        except (URLError, OSError, TimeoutError):
-            raise QQError("network_error", sending) from None
+        except (URLError, OSError, TimeoutError) as error:
+            kind = network_kind(error)
+            code = "network_error" if kind == "network" else "network_" + kind
+            raise QQError(code, sending) from None
         except Exception as error:
             if isinstance(error, QQError):
                 raise
@@ -623,6 +625,22 @@ class QQQueue:
                 MAX(CASE WHEN status='pending' THEN unixepoch('now')-unixepoch(updated_at) END) pending_age,
                 MAX(CASE WHEN status='pending' AND message_type='image' THEN unixepoch('now')-unixepoch(updated_at) END) image_age
                 FROM qq_outbox WHERE group_openid=?""",(settings["group_openid"],)).fetchone()
+            # Extract only server-generated identifiers. Never expose text, URLs or group IDs.
+            isolated = []
+            if counts.get("failed") or counts.get("uncertain"):
+                for item in db.execute("""SELECT q.id,e.post_id,q.message_type,q.status,q.error_code,
+                           CASE WHEN q.message_type='image' THEN substr(q.content,1,96) END caption
+                        FROM qq_outbox q LEFT JOIN events e ON e.id=q.event_id
+                        WHERE q.status IN ('failed','uncertain') ORDER BY q.id DESC LIMIT 20"""):
+                    part = dict(item)
+                    caption = part.pop("caption")
+                    match = re.fullmatch(r"TradingX #([0-9]+) 配图 ([0-9]+)/([0-9]+)", caption or "")
+                    if match and int(match[1]) == part["post_id"]:
+                        part.update(image_index=int(match[2]), image_count=int(match[3]))
+                    code = part["error_code"] or ""
+                    if not re.fullmatch(r"(?:[0-9]{1,10}|[a-z_]{1,40})",code):
+                        part["error_code"] = "unknown"
+                    isolated.append(part)
             phases = {"waiting":0,"sending":0,"delivered":0,"failed":0,"uncertain":0}
             for item in db.execute("""SELECT b.post_id,b.full_event_id,COUNT(q.id) parts,
                         sum(q.status='sent') delivered,sum(q.status='uncertain') uncertain,
@@ -637,7 +655,7 @@ class QQQueue:
             remaining = db.execute("""SELECT count(*) FROM qq_backfills WHERE group_openid=?
                                       AND full_event_id IS NULL""", (settings["group_openid"],)).fetchone()[0]
             state = self.store._state(db)
-        result = {"backfills":phases, "pending_age":timing["pending_age"],"image_age":timing["image_age"],
+        result = {"isolated_details":isolated, "backfills":phases, "pending_age":timing["pending_age"],"image_age":timing["image_age"],
                   "sending_age":timing["sending_age"],"pending_unlocks": remaining, "isolated": counts.get("uncertain",0)+counts.get("failed",0),
                   "appid": settings["appid"], "target_group_name": settings["target_group_name"],
                   "target_group_number": settings["target_group_number"], "bound": bool(settings["group_openid"]),

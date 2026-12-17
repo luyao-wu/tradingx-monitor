@@ -61,6 +61,15 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(self.videos.listing()[0]['title'],'修改后的视频标题')
         self.assertEqual([e['type'] for e in self.store.events()],['video_baseline'])
 
+    def test_video_counter_counts_failed_polls_and_resets(self):
+        client=Mock()
+        client.fetch.side_effect=[FetchError("network_error","unavailable"),
+                                  FetchError("network_error","unavailable"), self.normalize()]
+        for count in (1,2,0):
+            self.videos.poll(client)
+            for _ in range(3):
+                self.assertEqual(self.videos.status()["consecutive_failures"],count)
+
     def test_failed_second_endpoint_keeps_previous_snapshot_and_baseline(self):
         self.videos.apply(self.normalize())
         client=Mock();client._get.side_effect=[{'ok':True,'courses':[course(158)]},FetchError('network_error','无法连接')]

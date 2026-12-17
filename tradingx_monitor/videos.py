@@ -190,6 +190,7 @@ class VideoMonitor:
         fresh = bool(last) and (datetime.now(timezone.utc) - datetime.fromisoformat(last.replace("Z", "+00:00"))).total_seconds() <= self.config.interval_seconds * 2 + self.config.request_timeout * 2 + 30
         return {"initialized": state.get("video_initialized", False), "healthy": fresh and not state.get("video_last_error"),
             "stored_videos": total, "current_videos": state.get("video_current_count", 0),
+            "consecutive_failures": state.get("video_failures", 0),
             "last_success": last, "last_error": state.get("video_last_error"), "error_code": state.get("video_error_code"),
             "next_check": state.get("video_next_check"), "interval_seconds": self.config.interval_seconds,
             "latest": self.listing(1)[0] if total else None}

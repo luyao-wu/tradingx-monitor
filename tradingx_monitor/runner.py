@@ -74,6 +74,10 @@ def collect(config, store, client=None, *, scheduled=False):
 
 def next_delay(config, failures, error=None):
     if failures:
+        # One early retry for a transient read. Never accelerate rate limits
+        # or replay a delivery. Subsequent failures use the usual backoff.
+        if failures == 1 and error and error.code in ("network_error","http_408","http_500","http_502","http_503","http_504"):
+            return max(60, error.retry_after)
         delay = min(config.max_backoff_seconds, config.interval_seconds * 2 ** min(failures, 12))
         return max(delay, error.retry_after if error else 0)
     return max(60, config.interval_seconds * random.uniform(1 - config.jitter_ratio, 1 + config.jitter_ratio))

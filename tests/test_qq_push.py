@@ -173,6 +173,36 @@ class QQPushTests(unittest.TestCase):
         self.queue.enqueue()
         self.assertEqual(self.queue.status()["outbox"],{"pending":1,"sent":1})
 
+    def test_network_diagnostics_preserve_uncertainty_only_for_final_send(self):
+        from urllib.error import URLError
+        import socket
+        opener=Mock()
+        api=QQAPI(self.config,opener=opener)
+        for cause,code in ((TimeoutError("secret"),"network_timeout"),
+                           (URLError(socket.gaierror("secret")),"network_dns"),
+                           (ConnectionResetError("secret"),"network_connection")):
+            opener.open.side_effect=cause
+            for sending in [False,True]:
+                with self.assertRaises(QQError) as raised:
+                    api._request("/mock",authenticated=False,sending=sending)
+                self.assertEqual(raised.exception.code,code)
+                self.assertEqual(raised.exception.uncertain,sending)
+
+    def test_qq_report_contains_only_safe_image_details(self):
+        self.ingest([])
+        self.bind()
+        self.ingest([post(125,"private post")])
+        self.queue.enqueue()
+        with self.store.connect() as db:
+            db.execute("""UPDATE qq_outbox SET message_type='image',status='uncertain',
+                       content='TradingX #125 配图 2/2',error_code='network_error'""")
+        details=self.queue.status(redact_target=True)["isolated_details"]
+        self.assertEqual(details,[dict(id=1,post_id=125,message_type="image",status="uncertain",
+                         error_code="network_error",image_index=2,image_count=2)])
+        with self.store.connect() as db:
+            db.execute("UPDATE qq_outbox SET content='secret text',error_code='private/secret'")
+        self.assertNotIn("secret",str(self.queue.status()["isolated_details"]))
+
     def test_uncertain_delivery_is_not_automatically_repeated(self):
         self.ingest([]);self.bind()
         self.ingest([post(1,"新帖")]);self.queue.enqueue()

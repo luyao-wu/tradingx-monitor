@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import os
+import logging
+import socket
+import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -15,6 +18,19 @@ class FetchError(Exception):
         super().__init__(message)
         self.code = code
         self.retry_after = retry_after
+
+
+def network_kind(error):
+    cause = getattr(error, "reason", error)
+    if isinstance(cause, TimeoutError):
+        return "timeout"
+    if isinstance(cause, socket.gaierror):
+        return "dns"
+    if isinstance(cause, ssl.SSLError):
+        return "tls"
+    if isinstance(cause, ConnectionError):
+        return "connection"
+    return "network"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -116,7 +132,8 @@ class Client:
             if error.code == 429:
                 raise FetchError("rate_limited", "网站限制请求频率，已延后重试", delay) from None
             raise FetchError(f"http_{error.code}", f"网站接口返回 HTTP {error.code}", delay) from None
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError) as error:
+            logging.getLogger("tradingx").warning("read_failed kind=%s", network_kind(error))
             raise FetchError("network_error", "无法连接网站或请求超时", 0) from None
         try:
             data = json.loads(body)

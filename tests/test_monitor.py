@@ -204,6 +204,15 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(FetchError):
                 normalize_post(broken)
 
+    def test_only_first_transient_read_has_an_early_retry(self):
+        config=Config(interval_seconds=120)
+        for code in ("network_error","http_408","http_500","http_502","http_503","http_504"):
+            self.assertEqual(next_delay(config,1,FetchError(code,"offline")),60)
+            self.assertEqual(next_delay(config,2,FetchError(code,"offline")),480)
+            self.assertEqual(next_delay(config,1,FetchError(code,"offline",900)),900)
+        for code in ("auth_required","rate_limited","invalid_token"):
+            self.assertEqual(next_delay(config,1,FetchError(code,"failed")),240)
+
     def test_backoff_respects_retry_after_and_regular_jitter(self):
         config = Config()
         self.assertEqual(next_delay(config, 1, FetchError("rate_limited", "wait", 3600)), 3600)
