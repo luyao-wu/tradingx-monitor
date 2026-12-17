@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the sharing catalogue every ten minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

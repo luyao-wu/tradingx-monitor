@@ -273,6 +273,12 @@ class QQAPI:
         return sent["id"]
 
     def send_video(self, group_openid, filename, path, caption="", *, expected_sha256=None):
+        return self._send_file(group_openid, filename, path, caption, expected_sha256, video=True)
+
+    def send_pdf(self, group_openid, filename, path, caption, *, expected_sha256):
+        return self._send_file(group_openid, filename, path, caption, expected_sha256, video=False)
+
+    def _send_file(self, group_openid, filename, path, caption, expected_sha256, *, video):
         from .video_downloads import QQ_MAX_BYTES
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", group_openid) or group_openid == self.settings["target_group_number"]:
             raise QQError("group_not_bound")
@@ -281,7 +287,7 @@ class QQAPI:
         size = source.st_size
         if not 0 < size <= QQ_MAX_BYTES:raise QQError("video_too_large_for_qq")
         # QQ's >30 MB video soft limit becomes a file; keep the complete readable MP4.
-        file_type = 2 if size <= 30_000_000 else 4
+        file_type = 2 if video and size <= 30_000_000 else 4
         group_path = "/v2/groups/" + quote(group_openid, safe="")
         body = {"file_type":file_type,"file_name":filename,"srv_send_msg":False}
         if size <= 3_500_000:
@@ -522,8 +528,8 @@ class QQQueue:
             db.execute("BEGIN IMMEDIATE")
             # An unacknowledged part fences its own event. Never replay uncertain sends.
             # Large uploads have their own worker, but must still wait for their notice.
-            lane_filter = {"any":"1", "posts":"q.message_type!='video_file'",
-                           "files":"q.message_type='video_file'"}[lane]
+            lane_filter = {"any":"1", "posts":"q.message_type NOT IN ('video_file','weekly_pdf')",
+                           "files":"q.message_type IN ('video_file','weekly_pdf')"}[lane]
             candidates = db.execute(f"""SELECT q.* FROM qq_outbox q
                 WHERE q.status='pending' AND q.group_openid=? AND {lane_filter}
                   AND NOT EXISTS (SELECT 1 FROM qq_outbox prior WHERE prior.event_id=q.event_id
@@ -553,6 +559,17 @@ class QQQueue:
         try:
             if row["message_type"] == "image":
                 message_id = api.send_image(row["group_openid"], asset[2], asset[0], row["content"])
+            elif row["message_type"] == "weekly_pdf":
+                from .weekly import file_info
+                info = file_info(self.store, row["asset_key"])
+                if not info:
+                    raise QQError("weekly_pdf_missing")
+                name, path, checksum = info
+                try:
+                    message_id = api.send_pdf(row["group_openid"], name, path, row["content"],
+                                              expected_sha256=checksum)
+                except OSError:
+                    raise QQError("weekly_read_failed") from None
             elif row["message_type"] == "video_file":
                 try:
                     message_id = api.send_video(row["group_openid"],video_asset["display_name"],
@@ -655,7 +672,9 @@ class QQQueue:
             remaining = db.execute("""SELECT count(*) FROM qq_backfills WHERE group_openid=?
                                       AND full_event_id IS NULL""", (settings["group_openid"],)).fetchone()[0]
             state = self.store._state(db)
-        result = {"isolated_details":isolated, "backfills":phases, "pending_age":timing["pending_age"],"image_age":timing["image_age"],
+        result = {"sent_weekly_pdfs": sent.get("weekly_pdf", 0),
+                  "weekly_last_success": state.get("weekly_last_success"), "weekly_error": state.get("weekly_error"),
+                  "isolated_details":isolated, "backfills":phases, "pending_age":timing["pending_age"],"image_age":timing["image_age"],
                   "sending_age":timing["sending_age"],"pending_unlocks": remaining, "isolated": counts.get("uncertain",0)+counts.get("failed",0),
                   "appid": settings["appid"], "target_group_name": settings["target_group_name"],
                   "target_group_number": settings["target_group_number"], "bound": bool(settings["group_openid"]),

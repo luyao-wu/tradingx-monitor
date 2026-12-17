@@ -1,0 +1,19 @@
+[Unit]
+Description=Collect published Glassnode reports for the bound TradingX QQ bot
+After=network-online.target tradingx-monitor.service
+
+[Service]
+Type=oneshot
+User=tradingx
+Group=tradingx
+WorkingDirectory=/opt/tradingx-monitor
+ExecStart=/opt/tradingx-monitor/.qq-venv/bin/python -B -m tradingx_monitor.weekly poll
+UMask=0077
+Nice=10
+CPUQuota=75%
+MemoryMax=400M
+TimeoutStartSec=15min
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/tradingx-monitor/data /opt/tradingx-monitor/logs /opt/tradingx-monitor/secrets /opt/tradingx-monitor/service

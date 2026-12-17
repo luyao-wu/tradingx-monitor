@@ -129,3 +129,16 @@ python3 -m unittest discover -s tests -v
 视频目录由独立线程定时轮询。帖子和视频目录发生首次网络错误或临时服务器错误后，等待 60 秒再重试，尊重服务端要求的更长等待时间。连续失败按原规则退避。QQ 最终发送缺少回执时保留待核实状态，告警提供帖子编号和配图序号，不自动重发。QQ 文件上传校验与上传准备共享一次文件读取，上传前后核对文件身份。发送前的本地文件读取失败进入失败清单，平台是否已接受仍不明确的消息保留为待核实。面板分别展示等待补发、发送中、已送达、失败和待核实。
 
 语音转录按 90 秒窗口完成后写入 SQLite。输入文件、模型、窗口及解码参数未变时可从已完成的窗口继续。完整转录落库后删除中间分段。保留 CPU 双线程单工作进程、INT8、beam size 5 和 4 秒边界重叠。媒体隔离或经双份备份验证后归档时保留记录，不触发重新发送。
+
+### Glassnode 链上周报（可选）
+
+已有会员登录、QQ 绑定且运行新版 QQ worker 后，在项目目录以服务账号执行：
+
+```sh
+.qq-venv/bin/python -m pip install -r requirements-weekly.txt
+.qq-venv/bin/python -m tradingx_monitor.weekly enable
+```
+
+启用会立即从「分享」按发布日期从早到晚补发所有已发布的 Glassnode 链上周报，每篇一份含图 PDF，页脚可打开原文。仅在首次授权后启用。将 deploy/tradingx-weekly.service 和 deploy/tradingx-weekly.timer 安装至 /etc/systemd/system 并执行 `systemctl daemon-reload`、`systemctl enable --now tradingx-weekly.timer`，此后每 10 分钟检查一次。按原站文章 ID 去重，重复启用、编辑、重启不会重新排队。更换 QQ 目标后停止新增投递。
+
+文件保存在 data/weekly。下载或生成失败时不入队，下轮检查重试。发送失败或回执不明沿用 QQ 队列的人工核对流程。通过 /api/qq/status 查看 sent_weekly_pdfs、weekly_last_success 和 weekly_error。采集日志使用 `journalctl -u tradingx-weekly.service` 查看。
